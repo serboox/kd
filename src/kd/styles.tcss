@@ -1,0 +1,43 @@
+Screen {
+    background: $surface;
+}
+
+#filter {
+    dock: top;
+    border: tall $accent;
+}
+
+#namespaces {
+    height: 1fr;
+    border: round $panel-lighten-2;
+}
+
+#summary {
+    dock: top;
+    padding: 0 1;
+    background: $panel;
+    color: $text;
+}
+
+#status {
+    dock: bottom;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+#blocks {
+    height: 1fr;
+    padding: 0 1;
+}
+
+.block {
+    border: round $accent;
+    padding: 0 1;
+    margin: 1 0 0 0;
+    width: 1fr;
+}
+
+.empty {
+    padding: 1 2;
+}
