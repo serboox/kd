@@ -1064,3 +1064,40 @@ async def test_the_order_carries_to_another_namespace_but_folding_does_not(tmp_p
         blocks = app.screen.query(ContextBlock)
         assert [block.context for block in blocks] == [QA, PROD], "order is global"
         assert not any(block.collapsed for block in blocks), "folding stays with its namespace"
+
+
+@pytest.mark.asyncio
+async def test_left_goes_back_and_right_goes_into_the_pods(collapse):
+    app = KdApp(client=PodClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, ReportScreen)
+
+        await pilot.press("right")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert isinstance(app.screen, PodScreen)
+
+        await pilot.press("left")
+        await pilot.pause()
+        assert isinstance(app.screen, ReportScreen)
+
+        await pilot.press("left")
+        await pilot.pause()
+        assert isinstance(app.screen, NamespaceScreen)
+
+
+@pytest.mark.asyncio
+async def test_arrows_still_edit_the_filter_on_the_namespace_screen(collapse):
+    app = KdApp(client=FakeClient(), state=collapse)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("a", "p", "left", "left", "x")
+        await pilot.pause()
+
+        assert app.screen.query_one("#filter").value == "xap", "left must move the text cursor here"
+        assert isinstance(app.screen, NamespaceScreen)

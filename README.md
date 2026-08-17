@@ -78,11 +78,15 @@ kd --kubeconfig ~/.kube/alt --timeout 15
 the filter keeps your typing; `Enter` opens; `Ctrl+R` rescans; `Esc` quits.
 
 **Report screen** — `↑` `↓` move the selection between context blocks (the selected one is filled,
-not merely outlined); `Shift+↑` `Shift+↓` move the block itself; `Space` folds the focused one down
-to a single health line; `Enter` opens its pod list; `r` refreshes just that context; `R` refreshes
-every unfolded one; `i` cycles the auto-refresh interval; `Esc` goes back; `q` quits.
+not merely outlined); `Shift+↑` `Shift+↓` move the block itself; `→` or `Enter` opens its pod list;
+`←` or `Esc` goes back to the namespaces; `Space` folds the focused block down to a single health
+line; `r` refreshes just that context; `R` refreshes every unfolded one; `i` cycles the auto-refresh
+interval; `q` quits.
 
-**Pod list** — `↑` `↓` walk the pods; `r` refreshes; `Esc` returns to the report.
+**Pod list** — `↑` `↓` walk the pods; `←` or `Esc` returns to the report; `r` refreshes.
+
+Left and right read as depth throughout: `→` goes deeper, `←` comes back. On the namespace picker the
+horizontal arrows stay with the filter text, where a cursor is what you actually want.
 
 `Ctrl+T` cycles the colour theme anywhere in the app.
 

@@ -8,6 +8,7 @@ from rich.markup import escape
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Select, Static
@@ -236,6 +237,8 @@ class ContextBlock(Static):
         ("down", "screen.move(1)", "Next"),
         ("shift+up", "screen.reorder(-1)", "Move up"),
         ("shift+down", "screen.reorder(1)", "Move down"),
+        ("left", "app.pop_screen", "Back"),
+        ("right", "screen.open_pods", "Pods"),
     ]
 
     def __init__(self, context: str, collapsed: bool, palette: Palette) -> None:
@@ -301,13 +304,13 @@ class ContextBlock(Static):
 
 class ReportScreen(Screen):
     BINDINGS = [
-        ("escape", "app.pop_screen", "Namespaces"),
+        ("escape,left", "app.pop_screen", "Namespaces"),
         ("up", "move(-1)", "Prev"),
         ("down", "move(1)", "Next"),
         ("shift+up", "reorder(-1)", "Move up"),
         ("shift+down", "reorder(1)", "Move down"),
         ("space", "toggle", "Fold"),
-        ("enter", "open_pods", "Pods"),
+        ("enter,right", "open_pods", "Pods"),
         ("r", "reload_one", "Refresh one"),
         ("R", "reload_all", "Refresh all"),
         ("i", "cycle_interval", "Interval"),
@@ -597,9 +600,10 @@ POD_COLUMNS = ("pod", "ready", "status", "restarts", "age", "cpu", "memory", "im
 
 class PodScreen(Screen):
     BINDINGS = [
-        ("escape", "app.pop_screen", "Back"),
-        ("r", "reload", "Refresh"),
-        ("q", "app.quit", "Quit"),
+        Binding("escape", "app.pop_screen", "Back"),
+        Binding("left", "app.pop_screen", "Back", priority=True),
+        Binding("r", "reload", "Refresh"),
+        Binding("q", "app.quit", "Quit"),
     ]
 
     def __init__(self, context: str, namespace: str) -> None:
