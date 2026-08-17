@@ -965,3 +965,28 @@ async def test_a_superseded_pod_reload_cannot_overwrite_a_newer_one(collapse):
         table = painted_text(app.screen.query_one("#pods"))
         assert "api-attempt-2" in table
         assert "api-attempt-1" not in table
+
+
+@pytest.mark.asyncio
+async def test_the_selected_context_block_is_filled_and_arrows_move_the_selection(collapse):
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(100, 20)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        blocks = app.screen.query(ContextBlock)
+        assert blocks[0].has_focus
+
+        selected = blocks[0].styles.background
+        resting = blocks[1].styles.background
+        assert selected != resting, "the selected block must be filled, not just outlined"
+
+        await pilot.press("down")
+        await pilot.pause()
+        assert blocks[1].has_focus, "arrows must move the selection, not scroll the list"
+        assert blocks[1].styles.background == selected
+        assert blocks[0].styles.background == resting
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert blocks[0].has_focus

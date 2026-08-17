@@ -111,9 +111,14 @@ Footer {
     height: auto;
 }
 
+/* The selected context must read as selected at a glance, not as a scrolled-to one. */
 .block:focus {
     border: thick $accent;
-    background: $panel;
+    border-left: thick $accent;
+    background: $primary 22%;
+    border-title-color: $background;
+    border-title-background: $accent;
+    border-subtitle-color: $foreground 80%;
 }
 
 .block.failing {
@@ -123,6 +128,8 @@ Footer {
 
 .block.failing:focus {
     border: thick $error;
+    border-title-color: $background;
+    border-title-background: $error;
 }
 
 .block.settling {
@@ -132,6 +139,8 @@ Footer {
 
 .block.settling:focus {
     border: thick $warning;
+    border-title-color: $background;
+    border-title-background: $warning;
 }
 
 .empty {

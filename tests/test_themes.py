@@ -72,3 +72,29 @@ def test_pod_state_colours_stand_out_from_every_block_background(theme):
 
         muted = contrast(background, Color.parse(palette.muted))
         assert muted >= MIN_MUTED_CONTRAST, f"{theme} muted on {layer} is only {muted:.1f}:1"
+
+
+FOCUS_TINT = 0.22
+MIN_ACCENT_CONTRAST = 2.5
+
+
+@pytest.mark.parametrize("theme", THEME_NAMES)
+def test_the_selected_block_is_visibly_filled_not_just_outlined(theme):
+    """Arrow keys move a selection, so the selected block must read as filled at a glance."""
+    skin = SKINS[theme]
+    resting = Color.parse(skin.theme.surface)
+    selected = resting.blend(Color.parse(skin.theme.primary), FOCUS_TINT)
+
+    assert contrast(resting, selected) >= 1.25, (
+        f"{theme} selection is only {contrast(resting, selected):.2f}:1 against a resting block"
+    )
+
+    palette = palette_of(theme)
+    body = contrast(selected, Color.parse(palette.text))
+    assert body >= MIN_CONTRAST, f"{theme} body text on a selected block is only {body:.1f}:1"
+
+    for tone in STATE_TONES:
+        ratio = contrast(selected, Color.parse(getattr(palette, tone)))
+        assert ratio >= MIN_ACCENT_CONTRAST, (
+            f"{theme} {tone} on a selected block is only {ratio:.1f}:1"
+        )

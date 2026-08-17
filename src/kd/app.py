@@ -230,6 +230,11 @@ class ContextBlock(Static):
 
     can_focus = True
 
+    BINDINGS = [
+        ("up", "screen.move(-1)", "Prev"),
+        ("down", "screen.move(1)", "Next"),
+    ]
+
     def __init__(self, context: str, collapsed: bool, palette: Palette) -> None:
         super().__init__("", classes="block")
         self.context = context
