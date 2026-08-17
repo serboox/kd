@@ -121,3 +121,31 @@ def test_a_concurrent_instance_does_not_lose_the_other_ones_folds(tmp_path):
 
     written = json.loads(path.read_text())
     assert written["collapsed"] == {"api": ["ctx-a"], "billing": ["ctx-b"]}
+
+
+def test_context_order_is_global_and_survives_a_restart(tmp_path):
+    path = tmp_path / "state.json"
+    state = UiState(path)
+    state.known_contexts(["ctx-b", "ctx-a", "ctx-c"])
+    assert state.ordered(["ctx-c", "ctx-a"]) == ("ctx-a", "ctx-c")
+
+    state.swap_contexts("ctx-a", "ctx-c")
+    assert state.ordered(["ctx-a", "ctx-b", "ctx-c"]) == ("ctx-c", "ctx-b", "ctx-a")
+
+    assert UiState(path).ordered(["ctx-a", "ctx-c"]) == ("ctx-c", "ctx-a")
+
+
+def test_reordering_two_contexts_leaves_the_others_where_they_were(tmp_path):
+    state = UiState(tmp_path / "state.json")
+    state.known_contexts(["a", "b", "c", "d"])
+
+    state.swap_contexts("b", "d")
+    assert state.context_order == ("a", "d", "c", "b")
+
+
+def test_contexts_nobody_ordered_yet_come_last(tmp_path):
+    state = UiState(tmp_path / "state.json")
+    state.known_contexts(["b", "a"])
+    state.swap_contexts("a", "b")
+
+    assert state.ordered(["a", "b", "zz-new"]) == ("b", "a", "zz-new")

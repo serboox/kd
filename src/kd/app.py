@@ -140,6 +140,7 @@ class NamespaceScreen(Screen):
 
         app.inventory = scan.inventory
         app.scanned_contexts = scan.contexts
+        app.state.known_contexts(scan.contexts)
         self.refresh_options()
         self.repaint()
 
@@ -233,6 +234,8 @@ class ContextBlock(Static):
     BINDINGS = [
         ("up", "screen.move(-1)", "Prev"),
         ("down", "screen.move(1)", "Next"),
+        ("shift+up", "screen.reorder(-1)", "Move up"),
+        ("shift+down", "screen.reorder(1)", "Move down"),
     ]
 
     def __init__(self, context: str, collapsed: bool, palette: Palette) -> None:
@@ -301,6 +304,8 @@ class ReportScreen(Screen):
         ("escape", "app.pop_screen", "Namespaces"),
         ("up", "move(-1)", "Prev"),
         ("down", "move(1)", "Next"),
+        ("shift+up", "reorder(-1)", "Move up"),
+        ("shift+down", "reorder(1)", "Move down"),
         ("space", "toggle", "Fold"),
         ("enter", "open_pods", "Pods"),
         ("r", "reload_one", "Refresh one"),
@@ -345,7 +350,8 @@ class ReportScreen(Screen):
     def on_mount(self) -> None:
         app: KdApp = self.app  # type: ignore[assignment]
         self.interval_index = self.index_of(known_interval(app.state.refresh_interval))
-        self.contexts = app.inventory.contexts_with(self.namespace) if app.inventory else ()
+        found = app.inventory.contexts_with(self.namespace) if app.inventory else ()
+        self.contexts = app.state.ordered(found)
         blocks = self.query_one("#blocks", VerticalScroll)
         if not self.contexts:
             self.empty_notice = Static(classes="empty")
@@ -412,6 +418,31 @@ class ReportScreen(Screen):
             return
         focused = next((i for i, block in enumerate(blocks) if block.has_focus), -1)
         self.focus_block((focused + step) % len(blocks) if focused >= 0 else 0)
+
+    def action_reorder(self, step: int) -> None:
+        """Move the selected context; the new order is global, unlike folding."""
+        block = self.focused_block()
+        blocks = self.blocks
+        if block is None:
+            return
+        index = blocks.index(block)
+        target = index + step
+        if not 0 <= target < len(blocks):
+            return
+
+        neighbour = blocks[target]
+        app: KdApp = self.app  # type: ignore[assignment]
+        app.state.swap_contexts(block.context, neighbour.context)
+
+        container = self.query_one("#blocks", VerticalScroll)
+        if step < 0:
+            container.move_child(block, before=neighbour)
+        else:
+            container.move_child(block, after=neighbour)
+        self.contexts = tuple(item.context for item in self.blocks)
+        block.focus()
+        block.scroll_visible()
+        self.update_status()
 
     def action_toggle(self) -> None:
         block = self.focused_block()

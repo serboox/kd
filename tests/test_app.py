@@ -990,3 +990,77 @@ async def test_the_selected_context_block_is_filled_and_arrows_move_the_selectio
         await pilot.press("up")
         await pilot.pause()
         assert blocks[0].has_focus
+
+
+@pytest.mark.asyncio
+async def test_shift_arrows_reorder_the_context_blocks(collapse):
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert [block.context for block in app.screen.query(ContextBlock)] == [PROD, QA]
+
+        await pilot.press("shift+down")
+        await pilot.pause()
+
+        moved = app.screen.query(ContextBlock)
+        assert [block.context for block in moved] == [QA, PROD]
+        assert moved[1].has_focus, "the moved block keeps the selection"
+        assert collapse.context_order.index(QA) < collapse.context_order.index(PROD)
+
+        await pilot.press("shift+up")
+        await pilot.pause()
+        assert [block.context for block in app.screen.query(ContextBlock)] == [PROD, QA]
+
+
+@pytest.mark.asyncio
+async def test_reordering_at_the_edge_does_nothing(collapse):
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("shift+up")
+        await pilot.pause()
+        assert [block.context for block in app.screen.query(ContextBlock)] == [PROD, QA]
+
+
+@pytest.mark.asyncio
+async def test_the_order_carries_to_another_namespace_but_folding_does_not(tmp_path):
+    class TwoNamespaceClient(FakeClient):
+        def inventory(self, contexts):
+            return Inventory(
+                namespaces=(
+                    NamespaceEntry("api", (PROD, QA)),
+                    NamespaceEntry("billing", (PROD, QA)),
+                ),
+                errors={},
+            )
+
+    state = UiState(tmp_path / "state.json")
+    app = KdApp(client=TwoNamespaceClient(), namespace="api", state=state)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("shift+down")
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.pause()
+        assert [block.context for block in app.screen.query(ContextBlock)] == [QA, PROD]
+        assert app.screen.query(ContextBlock)[1].collapsed
+
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("b", "i")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert app.screen.namespace == "billing"
+        blocks = app.screen.query(ContextBlock)
+        assert [block.context for block in blocks] == [QA, PROD], "order is global"
+        assert not any(block.collapsed for block in blocks), "folding stays with its namespace"

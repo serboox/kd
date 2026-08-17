@@ -77,9 +77,10 @@ kd --kubeconfig ~/.kube/alt --timeout 15
 **Namespace picker** — type to filter; `↑` `↓` `PgUp` `PgDn` `Home` `End` move the selection while
 the filter keeps your typing; `Enter` opens; `Ctrl+R` rescans; `Esc` quits.
 
-**Report screen** — `↑` `↓` walk the context blocks; `Space` folds the focused one down to a single
-health line; `Enter` opens its pod list; `r` refreshes just that context; `R` refreshes every
-unfolded one; `i` cycles the auto-refresh interval; `Esc` goes back; `q` quits.
+**Report screen** — `↑` `↓` move the selection between context blocks (the selected one is filled,
+not merely outlined); `Shift+↑` `Shift+↓` move the block itself; `Space` folds the focused one down
+to a single health line; `Enter` opens its pod list; `r` refreshes just that context; `R` refreshes
+every unfolded one; `i` cycles the auto-refresh interval; `Esc` goes back; `q` quits.
 
 **Pod list** — `↑` `↓` walk the pods; `r` refreshes; `Esc` returns to the report.
 
@@ -140,7 +141,15 @@ against their background, so no theme can ship with text you cannot read.
 
 ### Remembered state
 
-Theme, refresh interval and the folded contexts of each namespace live in
+Two things are remembered with deliberately different scopes:
+
+- **The order of contexts is global.** Move a block with `Shift+↑` / `Shift+↓` in any namespace and
+  every other namespace shows the contexts in that order. Contexts you have never moved keep their
+  own alphabetical order behind the ones you have.
+- **Folding belongs to its namespace.** Folding a context in one namespace says nothing about the
+  same context in another — folding is about what you do not care about *here*.
+
+Theme, refresh interval, the global context order and the folded contexts of each namespace live in
 `${XDG_CONFIG_HOME:-~/.config}/kd/state.json`, written atomically.
 
 ## Requirements

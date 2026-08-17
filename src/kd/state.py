@@ -24,6 +24,7 @@ class UiState:
     ) -> None:
         self.path = path or default_state_path()
         self._collapsed: dict[str, set[str]] = {}
+        self._order: list[str] = []
         self._interval = default_interval
         self._theme = default_theme
         self._known_intervals = known_intervals
@@ -49,6 +50,9 @@ class UiState:
         theme = raw.get("theme")
         if isinstance(theme, str) and self._allowed_theme(theme):
             self._theme = theme
+        order = raw.get("context_order")
+        if isinstance(order, list):
+            self._order = [context for context in order if isinstance(context, str)]
         collapsed = raw.get("collapsed")
         if not isinstance(collapsed, dict):
             return
@@ -77,6 +81,7 @@ class UiState:
             {
                 "theme": self._theme,
                 "refresh_interval": self._interval,
+                "context_order": list(self._order),
                 "collapsed": collapsed,
             }
         )
@@ -128,3 +133,26 @@ class UiState:
         if not name:
             return False
         return self._known_themes is None or name in self._known_themes
+
+    def known_contexts(self, contexts: Collection[str]) -> None:
+        """Remember any context we have not ordered yet, keeping it after the ordered ones."""
+        fresh = [context for context in contexts if context not in self._order]
+        if fresh:
+            self._order.extend(sorted(fresh))
+            self.save()
+
+    def ordered(self, contexts: Collection[str]) -> tuple[str, ...]:
+        """The given contexts in the user's global order; unordered ones keep their own."""
+        ranked = {context: index for index, context in enumerate(self._order)}
+        return tuple(sorted(contexts, key=lambda ctx: (ranked.get(ctx, len(ranked)), ctx)))
+
+    def swap_contexts(self, first: str, second: str) -> None:
+        """Swap two contexts globally, so an order set in one namespace holds in all of them."""
+        self.known_contexts((first, second))
+        left, right = self._order.index(first), self._order.index(second)
+        self._order[left], self._order[right] = self._order[right], self._order[left]
+        self.save()
+
+    @property
+    def context_order(self) -> tuple[str, ...]:
+        return tuple(self._order)
