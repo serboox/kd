@@ -224,3 +224,213 @@ def test_a_kind_the_rbac_denies_is_reported_as_unavailable_not_as_zero(monkeypat
     assert report.unavailable == ("Secrets",)
     assert "Secret" not in report.counts
     assert report.counts["Pod"] == 1
+
+
+def imaged_pod(image, ready=True, sidecar=None):
+    containers = [
+        {"name": "app", "ready": ready, "restartCount": 0, "image": image, "state": {"running": {}}}
+    ]
+    if sidecar:
+        containers.append(
+            {
+                "name": "proxy",
+                "ready": ready,
+                "restartCount": 0,
+                "image": sidecar,
+                "state": {"running": {}},
+            }
+        )
+    return {
+        "kind": "Pod",
+        "metadata": {"name": "p"},
+        "spec": {"containers": [{"name": c["name"], "image": c["image"]} for c in containers]},
+        "status": {"phase": "Running", "containerStatuses": containers},
+    }
+
+
+def test_short_image_drops_the_registry_path_and_shortens_digests():
+    from kd.kube import short_image
+
+    assert short_image("europe-docker.pkg.dev/acme/repo/app:1.42.0") == "app:1.42.0"
+    assert short_image("app:1.42.0") == "app:1.42.0"
+    assert short_image("acme/app@sha256:0123456789abcdef0123") == "app@0123456789ab"
+
+
+def test_pods_are_grouped_by_the_images_they_actually_run():
+    from kd.kube import group_by_image
+
+    groups = group_by_image(
+        [
+            imaged_pod("acme/app:1.42.0"),
+            imaged_pod("acme/app:1.42.0"),
+            imaged_pod("acme/app:1.41.3", ready=False),
+        ]
+    )
+
+    assert [group.images for group in groups] == [("acme/app:1.42.0",), ("acme/app:1.41.3",)]
+    assert groups[0].stats.total == 2
+    assert groups[0].stats.ready == 2
+    assert groups[1].stats.not_ready == 1
+
+
+def test_a_sidecar_makes_a_distinct_image_set():
+    from kd.kube import group_by_image
+
+    groups = group_by_image(
+        [
+            imaged_pod("acme/app:1.0"),
+            imaged_pod("acme/app:1.0", sidecar="acme/proxy:2.1"),
+        ]
+    )
+
+    assert len(groups) == 2
+    assert ("acme/app:1.0", "acme/proxy:2.1") in [group.images for group in groups]
+
+
+def test_running_images_win_over_the_spec():
+    from kd.kube import pod_images
+
+    pod = {
+        "spec": {"containers": [{"name": "app", "image": "acme/app:latest"}]},
+        "status": {"containerStatuses": [{"name": "app", "image": "acme/app:1.42.0"}]},
+    }
+    assert pod_images(pod) == ("acme/app:1.42.0",)
+
+    pending = {"spec": {"containers": [{"name": "app", "image": "acme/app:1.42.0"}]}, "status": {}}
+    assert pod_images(pending) == ("acme/app:1.42.0",)
+
+
+def test_a_container_missing_from_the_status_is_taken_from_the_spec():
+    from kd.kube import pod_images
+
+    pod = {
+        "spec": {
+            "containers": [
+                {"name": "app", "image": "acme/app:1.42.0"},
+                {"name": "proxy", "image": "acme/proxy:2.1"},
+            ]
+        },
+        "status": {"containerStatuses": [{"name": "app", "image": "acme/app:1.42.1"}]},
+    }
+    assert pod_images(pod) == ("acme/app:1.42.1", "acme/proxy:2.1")
+
+
+def test_init_and_ephemeral_containers_do_not_split_a_rollout():
+    from kd.kube import group_by_image
+
+    plain = imaged_pod("acme/app:1.0")
+    with_extras = imaged_pod("acme/app:1.0")
+    with_extras["spec"]["initContainers"] = [{"name": "migrate", "image": "acme/migrate:9"}]
+    with_extras["status"]["initContainerStatuses"] = [
+        {"name": "migrate", "image": "acme/migrate:9"}
+    ]
+    with_extras["status"]["ephemeralContainerStatuses"] = [{"name": "debug", "image": "busybox:1"}]
+
+    groups = group_by_image([plain, with_extras])
+    assert len(groups) == 1
+    assert groups[0].images == ("acme/app:1.0",)
+
+
+def test_the_same_name_from_two_registries_stays_two_groups():
+    from kd.kube import group_by_image
+
+    groups = group_by_image([imaged_pod("registry-a/app:1.0"), imaged_pod("registry-b/app:1.0")])
+    assert len(groups) == 2
+
+
+def test_digests_sharing_a_prefix_stay_apart():
+    from kd.kube import group_by_image
+
+    first = "acme/app@sha256:0123456789abcdef" + "a" * 48
+    second = "acme/app@sha256:0123456789abcdef" + "b" * 48
+    groups = group_by_image([imaged_pod(first), imaged_pod(second)])
+    assert len(groups) == 2
+
+
+def test_an_empty_namespace_has_no_image_groups():
+    from kd.kube import group_by_image
+
+    assert group_by_image([]) == ()
+
+
+def test_pod_age_survives_naive_and_malformed_timestamps():
+    from datetime import UTC, datetime
+
+    from kd.kube import pod_age
+
+    now = datetime(2026, 8, 17, 12, 0, tzinfo=UTC)
+    assert pod_age({"status": {"startTime": "2026-08-17T11:00:00+00:00"}}, now) == 3600
+    assert pod_age({"status": {"startTime": "2026-08-17T11:00:00"}}, now) == 3600
+    assert pod_age({"status": {"startTime": "not a date"}}, now) is None
+    assert pod_age({"status": {"startTime": 12345}}, now) is None
+    assert pod_age({}, now) is None
+
+
+def test_readiness_counts_every_container_the_spec_asks_for():
+    from kd.kube import pod_details
+
+    pod = {
+        "spec": {"containers": [{"name": "app"}, {"name": "proxy"}]},
+        "status": {"containerStatuses": [{"name": "app", "ready": True}]},
+    }
+    assert pod_details([pod])[0].ready == "1/2"
+
+
+def test_a_currently_terminated_container_reports_its_reason():
+    from kd.kube import last_issue
+
+    pod = {
+        "status": {
+            "containerStatuses": [
+                {"state": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}}
+            ]
+        }
+    }
+    assert last_issue(pod) == "OOMKilled (137)"
+
+
+def test_a_malformed_restart_count_does_not_break_the_pod_list():
+    from kd.kube import pod_details, summarize_pods
+
+    pod = {
+        "spec": {"containers": [{"name": "app"}]},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [{"name": "app", "ready": True, "restartCount": "many"}],
+        },
+    }
+    assert pod_details([pod])[0].restarts == 0
+    assert summarize_pods([pod]).restarts == 0
+
+
+def test_pods_are_listed_even_when_the_metrics_api_is_missing(monkeypatch):
+    from kd.kube import KubectlClient, KubectlError
+
+    client = KubectlClient()
+    pods_json = (
+        '{"items": [{"kind": "Pod", "metadata": {"name": "api-1"}, '
+        '"spec": {"containers": [{"name": "app", "image": "acme/app:1.0"}]}, '
+        '"status": {"phase": "Running", "containerStatuses": '
+        '[{"name": "app", "ready": true, "restartCount": 0, "image": "acme/app:1.0"}]}}]}'
+    )
+
+    def fake_run(args, context=None):
+        if args[0] == "top":
+            raise KubectlError("timed out after 30s")
+        return StubProcess(stdout=pods_json)
+
+    monkeypatch.setattr(client, "_run", fake_run)
+    pods = client.pods("ctx", "api")
+
+    assert len(pods) == 1
+    assert pods[0].cpu is None
+
+
+def test_unusable_top_output_is_ignored():
+    from kd.kube import parse_usage
+
+    assert parse_usage("") == {}
+    assert parse_usage("error: Metrics API not available\n") == {}
+    assert parse_usage("W0817 partial metrics returned for some pods\n") == {}
+    assert parse_usage("api-1   12m   64Mi\n") == {"api-1": ("12m", "64Mi")}
+    assert parse_usage("api-1   12m   64Mi\nerror: nope\n") == {"api-1": ("12m", "64Mi")}

@@ -4,8 +4,14 @@ from collections import Counter
 import pytest
 from textual.geometry import Region
 
-from kd.app import ContextBlock, KdApp, NamespaceScreen, ReportScreen
-from kd.kube import ContextReport, Inventory, NamespaceEntry, summarize_pods
+from kd.app import ContextBlock, KdApp, NamespaceScreen, PodScreen, ReportScreen
+from kd.kube import (
+    ContextReport,
+    Inventory,
+    NamespaceEntry,
+    group_by_image,
+    summarize_pods,
+)
 from kd.state import UiState
 from kd.theme import THEME_NAMES, palette_of
 
@@ -14,13 +20,15 @@ QA = "gke_acme_europe-west4_ams-qa-gcp"
 OTHER = "gke_acme_us-central1_dal-prod-gcp"
 
 
-def running_pod(ready=True):
+def running_pod(ready=True, image="acme/app:1.42.0"):
     return {
         "kind": "Pod",
         "metadata": {"name": "p"},
         "status": {
             "phase": "Running",
-            "containerStatuses": [{"ready": ready, "restartCount": 0, "state": {"running": {}}}],
+            "containerStatuses": [
+                {"ready": ready, "restartCount": 0, "image": image, "state": {"running": {}}}
+            ],
         },
     }
 
@@ -43,10 +51,12 @@ class FakeClient:
 
     def report(self, context, namespace):
         self.report_calls.append((context, namespace))
+        pods = [running_pod(), running_pod(ready=False)]
         return ContextReport(
             context=context,
-            pods=summarize_pods([running_pod(), running_pod(ready=False)]),
+            pods=summarize_pods(pods),
             counts={"Deployment": 4, "ConfigMap": 7, "ReplicaSet": 11},
+            images=group_by_image(pods),
         )
 
 
@@ -696,3 +706,262 @@ async def test_the_health_tally_counts_contexts_that_are_still_loading(collapse)
         tally = painted_text(app.screen.query_one("#health"))
         assert "2 healthy" in tally
         assert "loading" not in tally
+
+
+class RollingClient(FakeClient):
+    """A namespace caught mid-rollout: two image versions live at once."""
+
+    def report(self, context, namespace):
+        pods = [
+            running_pod(image="acme/app:1.42.0"),
+            running_pod(image="acme/app:1.42.0"),
+            running_pod(image="acme/app:1.41.3", ready=False),
+        ]
+        return ContextReport(
+            context=context,
+            pods=summarize_pods(pods),
+            counts={},
+            images=group_by_image(pods),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_single_image_version_is_shown_once(collapse):
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        block = painted_text(app.screen.query(ContextBlock)[0])
+        assert "image" in block
+        assert "app:1.42.0" in block
+        assert "versions live" not in block
+
+
+@pytest.mark.asyncio
+async def test_pods_on_different_images_are_listed_separately(collapse):
+    app = KdApp(client=RollingClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        block = painted_text(app.screen.query(ContextBlock)[0])
+        assert "2 versions live" in block
+
+        newer = next(line for line in block.splitlines() if "app:1.42.0" in line)
+        older = next(line for line in block.splitlines() if "app:1.41.3" in line)
+        assert "2 pods" in newer and "2 alive" in newer
+        assert "1 pod  " in older and "1 not ready" in older
+
+
+@pytest.mark.asyncio
+async def test_a_folded_block_still_reveals_a_split_rollout(collapse):
+    app = KdApp(client=RollingClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+
+        folded = painted_text(app.screen.query(ContextBlock)[0])
+        assert "2 versions live" in folded
+
+
+def pod_json(name, image="acme/app:1.42.0", ready=True, restarts=0, waiting=None, node="node-a"):
+    state = {"waiting": {"reason": waiting}} if waiting else {"running": {}}
+    return {
+        "kind": "Pod",
+        "metadata": {"name": name, "creationTimestamp": "2026-08-17T00:00:00+00:00"},
+        "spec": {"containers": [{"name": "app", "image": image}], "nodeName": node},
+        "status": {
+            "phase": "Running",
+            "startTime": "2026-08-17T00:00:00+00:00",
+            "containerStatuses": [
+                {
+                    "name": "app",
+                    "ready": ready,
+                    "restartCount": restarts,
+                    "image": image,
+                    "state": state,
+                    "lastState": (
+                        {"terminated": {"reason": "OOMKilled", "exitCode": 137}} if restarts else {}
+                    ),
+                }
+            ],
+        },
+    }
+
+
+class PodClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.pods_calls = []
+
+    def pods(self, context, namespace):
+        from kd.kube import pod_details
+
+        self.pods_calls.append((context, namespace))
+        return pod_details(
+            [
+                pod_json("api-7d9f-abcde"),
+                pod_json("api-7d9f-fghij", ready=False, restarts=3, waiting="CrashLoopBackOff"),
+            ],
+            usage={"api-7d9f-abcde": ("12m", "64Mi")},
+        )
+
+
+@pytest.mark.asyncio
+async def test_enter_opens_the_pod_list_while_space_only_folds(collapse):
+    client = PodClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+        assert isinstance(app.screen, ReportScreen), "space must not leave the report"
+        assert app.screen.query(ContextBlock)[0].collapsed
+
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert isinstance(app.screen, PodScreen)
+        assert client.pods_calls == [(PROD, "api")]
+
+
+@pytest.mark.asyncio
+async def test_the_pod_list_shows_usage_restarts_age_and_image(collapse):
+    app = KdApp(client=PodClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(170, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        table = painted_text(app.screen.query_one("#pods"))
+        assert "api-7d9f-abcde" in table
+        assert "12m" in table and "64Mi" in table
+        assert "CrashLoopBackOff" in table
+        assert "OOMKilled" in table
+        assert "app:1.42.0" in table
+        assert "node-a" in table
+
+        status = painted_text(app.screen.query_one("#status"))
+        assert "2 pods" in status
+        assert "1 unhealthy" in status
+        assert "3 restarts" in status
+
+
+@pytest.mark.asyncio
+async def test_the_pod_list_says_when_no_metrics_are_available(collapse):
+    class NoMetricsClient(PodClient):
+        def pods(self, context, namespace):
+            from kd.kube import pod_details
+
+            return pod_details([pod_json("api-1")], usage={})
+
+    app = KdApp(client=NoMetricsClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert "no metrics-server" in painted_text(app.screen.query_one("#status"))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_pod_query_is_reported_on_the_screen(collapse):
+    class AngryClient(PodClient):
+        def pods(self, context, namespace):
+            raise RuntimeError("pods is forbidden")
+
+    app = KdApp(client=AngryClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert "pods is forbidden" in painted_text(app.screen.query_one("#status"))
+
+
+@pytest.mark.asyncio
+async def test_partial_metrics_are_called_out(collapse):
+    class PartialClient(PodClient):
+        def pods(self, context, namespace):
+            from kd.kube import pod_details
+
+            return pod_details(
+                [pod_json("api-1"), pod_json("api-2")],
+                usage={"api-1": ("12m", "64Mi")},
+            )
+
+    app = KdApp(client=PartialClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert "metrics for 1 of 2 pods" in painted_text(app.screen.query_one("#status"))
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_pod_reload_cannot_overwrite_a_newer_one(collapse):
+    class GatedPodClient(PodClient):
+        def __init__(self):
+            super().__init__()
+            self.gates = {}
+            self.attempts = 0
+            self.lock = threading.Lock()
+
+        def pods(self, context, namespace):
+            from kd.kube import pod_details
+
+            with self.lock:
+                self.attempts += 1
+                attempt = self.attempts
+                gate = self.gates.setdefault(attempt, threading.Event())
+            gate.wait(timeout=5)
+            return pod_details([pod_json(f"api-attempt-{attempt}")], usage={})
+
+    client = GatedPodClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        while 1 not in client.gates:
+            await pilot.pause()
+
+        await pilot.press("r")
+        await pilot.pause()
+        while 2 not in client.gates:
+            await pilot.pause()
+
+        client.gates[2].set()
+        await pilot.pause()
+        await pilot.pause()
+        client.gates[1].set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        table = painted_text(app.screen.query_one("#pods"))
+        assert "api-attempt-2" in table
+        assert "api-attempt-1" not in table

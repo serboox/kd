@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 MAX_PARALLEL_CONTEXTS = 8
 
@@ -68,10 +69,32 @@ class PodStats:
 
 
 @dataclass
+class PodDetail:
+    name: str
+    ready: str
+    status: str
+    restarts: int
+    last_issue: str | None
+    age_seconds: float | None
+    cpu: str | None
+    memory: str | None
+    node: str
+    images: tuple[str, ...]
+    healthy: bool
+
+
+@dataclass
+class ImageGroup:
+    images: tuple[str, ...]
+    stats: PodStats
+
+
+@dataclass
 class ContextReport:
     context: str
     pods: PodStats = field(default_factory=PodStats)
     counts: dict[str, int] = field(default_factory=dict)
+    images: tuple[ImageGroup, ...] = ()
     unavailable: tuple[str, ...] = ()
     error: str | None = None
     updated_at: float = field(default_factory=time.monotonic)
@@ -142,10 +165,156 @@ def summarize_pods(items: Sequence[dict]) -> PodStats:
     for pod in items:
         bucket = classify_pod(pod)
         setattr(stats, bucket, getattr(stats, bucket) + 1)
-        for container in pod.get("status", {}).get("containerStatuses") or []:
-            stats.restarts += int(container.get("restartCount") or 0)
+        stats.restarts += _restarts(pod.get("status", {}).get("containerStatuses") or [])
         stats.issues.update(_pod_issues(pod))
     return stats
+
+
+def short_image(image: str) -> str:
+    """Drop the registry path: `eu.pkg.dev/proj/repo/app:1.2.3` reads as `app:1.2.3`."""
+    name = image.rsplit("/", 1)[-1]
+    if "@sha256:" in name:
+        repository, digest = name.split("@sha256:", 1)
+        return f"{repository}@{digest[:12]}"
+    return name
+
+
+def pod_images(pod: dict) -> tuple[str, ...]:
+    """Full images of the pod's normal containers; a running image wins over the spec.
+
+    Init and ephemeral containers are left out on purpose: they are scaffolding and debug
+    shells, and folding them in would split a healthy rollout into phantom versions.
+    """
+    images = {
+        container.get("name"): container.get("image")
+        for container in pod.get("spec", {}).get("containers") or []
+    }
+    for status in pod.get("status", {}).get("containerStatuses") or []:
+        if status.get("image"):
+            images[status.get("name")] = status["image"]
+    return tuple(sorted({image for image in images.values() if image}))
+
+
+def group_by_image(items: Sequence[dict]) -> tuple[ImageGroup, ...]:
+    buckets: dict[tuple[str, ...], list[dict]] = {}
+    for pod in items:
+        buckets.setdefault(pod_images(pod), []).append(pod)
+    groups = [
+        ImageGroup(images=images, stats=summarize_pods(pods)) for images, pods in buckets.items()
+    ]
+    groups.sort(key=lambda group: (-group.stats.total, group.images))
+    return tuple(groups)
+
+
+WAITING_NOISE = ("ContainerCreating", "PodInitializing")
+
+
+def pod_status(pod: dict) -> tuple[str, bool]:
+    """A kubectl-style status word plus whether the pod counts as healthy."""
+    if pod.get("metadata", {}).get("deletionTimestamp"):
+        return "Terminating", False
+
+    status = pod.get("status", {})
+    containers = status.get("containerStatuses") or []
+    for container in containers:
+        waiting = (container.get("state") or {}).get("waiting") or {}
+        reason = waiting.get("reason")
+        if reason and reason not in WAITING_NOISE:
+            return reason, False
+
+    phase = status.get("phase") or "Unknown"
+    if phase == "Running":
+        if containers and all(container.get("ready") for container in containers):
+            return "Running", True
+        return "NotReady", False
+    return phase, phase == "Succeeded"
+
+
+def pod_age(pod: dict, now: datetime | None = None) -> float | None:
+    started = pod.get("status", {}).get("startTime") or pod.get("metadata", {}).get(
+        "creationTimestamp"
+    )
+    try:
+        stamp = datetime.fromisoformat(started)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (_utc(now or datetime.now(UTC)) - _utc(stamp)).total_seconds())
+
+
+def _utc(stamp: datetime) -> datetime:
+    """Kubernetes stamps are UTC; a naive one is read as UTC rather than crashing the screen."""
+    return stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
+
+
+def last_issue(pod: dict) -> str | None:
+    """Why a container died, which is what a restart count leaves unsaid."""
+    for container in pod.get("status", {}).get("containerStatuses") or []:
+        for state in (container.get("state"), container.get("lastState")):
+            terminated = (state or {}).get("terminated") or {}
+            reason = terminated.get("reason")
+            if reason:
+                exit_code = terminated.get("exitCode")
+                return f"{reason} ({exit_code})" if exit_code is not None else reason
+    return None
+
+
+def _restarts(containers: Sequence[dict]) -> int:
+    total = 0
+    for container in containers:
+        try:
+            total += int(container.get("restartCount") or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+QUANTITY = re.compile(r"^\d+(\.\d+)?(m|n|u|Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$")
+
+
+def parse_usage(text: str) -> dict[str, tuple[str, str]]:
+    """Rows of `kubectl top pods --no-headers`: name, cpu, memory.
+
+    Warnings and errors share the stream with the rows, so only quantity-shaped pairs count.
+    """
+    usage: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and QUANTITY.match(parts[1]) and QUANTITY.match(parts[2]):
+            usage[parts[0]] = (parts[1], parts[2])
+    return usage
+
+
+def pod_details(
+    items: Sequence[dict],
+    usage: dict[str, tuple[str, str]] | None = None,
+    now: datetime | None = None,
+) -> tuple[PodDetail, ...]:
+    usage = usage or {}
+    details = []
+    for pod in items:
+        containers = pod.get("status", {}).get("containerStatuses") or []
+        wanted = len(pod.get("spec", {}).get("containers") or []) or len(containers)
+        ready = sum(1 for container in containers if container.get("ready"))
+        status, healthy = pod_status(pod)
+        name = pod.get("metadata", {}).get("name", "")
+        cpu, memory = usage.get(name, (None, None))
+        details.append(
+            PodDetail(
+                name=name,
+                ready=f"{ready}/{wanted}",
+                status=status,
+                restarts=_restarts(containers),
+                last_issue=last_issue(pod),
+                age_seconds=pod_age(pod, now),
+                cpu=cpu,
+                memory=memory,
+                node=pod.get("spec", {}).get("nodeName") or "",
+                images=pod_images(pod),
+                healthy=healthy,
+            )
+        )
+    details.sort(key=lambda detail: (detail.healthy, detail.name))
+    return tuple(details)
 
 
 def count_items(payload: dict, kinds: Sequence[ResourceKind]) -> tuple[dict[str, int], list[dict]]:
@@ -266,6 +435,7 @@ class KubectlClient:
                 context=context,
                 pods=summarize_pods(pods),
                 counts=counts,
+                images=group_by_image(pods),
                 unavailable=missing + denied,
                 error=None,
             )
@@ -299,8 +469,25 @@ class KubectlClient:
             context=context,
             pods=summarize_pods(pods),
             counts=counts,
+            images=group_by_image(pods),
             unavailable=tuple(unavailable),
         )
+
+    def pods(self, context: str, namespace: str) -> tuple[PodDetail, ...]:
+        """Per-pod detail for one namespace, with usage when the cluster serves metrics."""
+        result = self._run(["get", "pods", "-n", namespace, "-o", "json"], context=context)
+        payload = _try_parse_json(result.stdout)
+        if payload is None:
+            raise KubectlError(_clean_error(result.stderr) or "cannot list pods")
+
+        usage: dict[str, tuple[str, str]] = {}
+        try:
+            top = self._run(["top", "pods", "-n", namespace, "--no-headers"], context=context)
+        except KubectlError:
+            top = None
+        if top is not None and top.returncode == 0:
+            usage = parse_usage(top.stdout)
+        return pod_details(payload.get("items") or [], usage)
 
     def reports(self, contexts: Sequence[str], namespace: str) -> list[ContextReport]:
         def build(context: str) -> ContextReport:

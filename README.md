@@ -17,6 +17,10 @@ Everything is read-only: `kd` never writes to a cluster.
 ╭─ ● ams-prod ▾ ───────────────────────────────────────────────────────────────────────────────╮
 │ pods  22  ·  ● 22 alive                                                                      │
 │                                                                                              │
+│ images 2 versions live                                                                       │
+│   app:1.42.0  ·  17 pods  ● 17 alive                                                         │
+│   app:1.41.3  ·  5 pods  ● 5 alive                                                           │
+│                                                                                              │
 │ Deployments       3   Rollouts          1   StatefulSets      0   DaemonSets        0        │
 │ ReplicaSets      11   Jobs              4   CronJobs          2   ConfigMaps       12        │
 │ Secrets           9   Services          1   Ingresses         1   PVCs              0        │
@@ -25,6 +29,8 @@ Everything is read-only: `kd` never writes to a cluster.
 ╭─ ● dal-prod ▾ ───────────────────────────────────────────────────────────────────────────────╮
 │ pods  7  ·  ● 6 alive  ·  ● 1 not ready                                                      │
 │ ▲ CrashLoopBackOff ×1                                                                        │
+│                                                                                              │
+│ image  app:1.42.0                                                                            │
 │                                                                                              │
 │ Deployments       2   Rollouts          0   StatefulSets      1   DaemonSets        0        │
 ╰──────────────────────────── gke_acme-prod_us-central1_dal-prod  ·  4s ago ───────────────────╯
@@ -71,9 +77,11 @@ kd --kubeconfig ~/.kube/alt --timeout 15
 **Namespace picker** — type to filter; `↑` `↓` `PgUp` `PgDn` `Home` `End` move the selection while
 the filter keeps your typing; `Enter` opens; `Ctrl+R` rescans; `Esc` quits.
 
-**Report screen** — `↑` `↓` walk the context blocks; `Space` or `Enter` folds the focused one down to
-a single health line; `r` refreshes just that context; `R` refreshes every unfolded one; `i` cycles
-the auto-refresh interval; `Esc` goes back; `q` quits.
+**Report screen** — `↑` `↓` walk the context blocks; `Space` folds the focused one down to a single
+health line; `Enter` opens its pod list; `r` refreshes just that context; `R` refreshes every
+unfolded one; `i` cycles the auto-refresh interval; `Esc` goes back; `q` quits.
+
+**Pod list** — `↑` `↓` walk the pods; `r` refreshes; `Esc` returns to the report.
 
 `Ctrl+T` cycles the colour theme anywhere in the app.
 
@@ -89,6 +97,28 @@ folded block still refreshes it on demand.
 
 Each block carries its own age (`updated 12s ago`) in its bottom border; the status line carries the
 age of the most recent refresh anywhere on the screen.
+
+### Images
+
+Each block shows the image versions its pods actually run, taken from the running containers rather
+than the spec. When a namespace is mid-rollout, every distinct image set is listed on its own line
+with its own pod tally, so a half-finished deployment or a forgotten old replicaset is visible at a
+glance. Registry paths are trimmed and digests shortened, so `eu.pkg.dev/acme/repo/app:1.42.0` reads
+as `app:1.42.0`. A folded block still says `2 versions live`.
+
+### Pod detail
+
+`Enter` on a context opens its pods: readiness, status, restart count with the reason the container
+last died (`3 (OOMKilled (137))`), uptime, live CPU and memory, image version and node. Unhealthy
+pods sort to the top. CPU and memory come from `kubectl top`; where no metrics API is installed the
+columns read `-` and the status line says so.
+
+```
+ pod                     ready  status            restarts       age  cpu   memory  image        node
+ api-7d9f-fghij          0/1    CrashLoopBackOff  3 (Error (2))  1m   -     -       app:1.42.0   node-b
+ api-7d9f-abcde          1/1    Running           0              10d  9m    107Mi   app:1.42.0   node-a
+ 2 pods │ ↻ 3 restarts │ ▲ 1 unhealthy
+```
 
 ### Health
 

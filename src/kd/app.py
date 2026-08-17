@@ -5,15 +5,32 @@ from collections import Counter
 from dataclasses import dataclass
 
 from rich.markup import escape
+from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Input, Label, OptionList, Select, Static
+from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from .kube import ContextReport, Inventory, KubectlClient, KubectlError, short_context
-from .render import ago, health, health_colour, report_markup, summary_line
+from .kube import (
+    ContextReport,
+    Inventory,
+    KubectlClient,
+    KubectlError,
+    PodDetail,
+    short_context,
+    short_image,
+)
+from .render import (
+    ago,
+    duration,
+    health,
+    health_colour,
+    plural,
+    report_markup,
+    summary_line,
+)
 from .state import UiState
 from .theme import DEFAULT_SKIN, SKINS, THEME_NAMES, Palette, palette_of
 
@@ -32,10 +49,6 @@ LIST_NAVIGATION = {
     "home": "first",
     "end": "last",
 }
-
-
-def plural(count: int, noun: str) -> str:
-    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def joined(segments: list[str], palette: Palette) -> str:
@@ -283,7 +296,8 @@ class ReportScreen(Screen):
         ("escape", "app.pop_screen", "Namespaces"),
         ("up", "move(-1)", "Prev"),
         ("down", "move(1)", "Next"),
-        ("space,enter", "toggle", "Fold"),
+        ("space", "toggle", "Fold"),
+        ("enter", "open_pods", "Pods"),
         ("r", "reload_one", "Refresh one"),
         ("R", "reload_all", "Refresh all"),
         ("i", "cycle_interval", "Interval"),
@@ -404,6 +418,11 @@ class ReportScreen(Screen):
         if not block.collapsed:
             self.refresh_block(block)
         self.update_status()
+
+    def action_open_pods(self) -> None:
+        block = self.focused_block()
+        if block is not None:
+            self.app.push_screen(PodScreen(block.context, self.namespace))
 
     def focused_block(self) -> ContextBlock | None:
         return next((block for block in self.blocks if block.has_focus), None)
@@ -534,6 +553,106 @@ class ReportScreen(Screen):
             segments.append(f"[{palette.dead}]▲ unreachable: {names}[/]")
         if absent:
             segments.append(f"[{palette.muted}]absent in: {', '.join(absent)}[/]")
+        self.query_one("#status", Static).update(joined(segments, palette))
+
+
+POD_COLUMNS = ("pod", "ready", "status", "restarts", "age", "cpu", "memory", "image", "node")
+
+
+class PodScreen(Screen):
+    BINDINGS = [
+        ("escape", "app.pop_screen", "Back"),
+        ("r", "reload", "Refresh"),
+        ("q", "app.quit", "Quit"),
+    ]
+
+    def __init__(self, context: str, namespace: str) -> None:
+        super().__init__()
+        self.context = context
+        self.namespace = namespace
+        self.generation = 0
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Horizontal(
+            Static(
+                f"{HELM} [bold]{escape(self.namespace)}[/bold] "
+                f"[dim]on[/dim] [bold]{escape(short_context(self.context))}[/bold]",
+                id="summary",
+            ),
+            id="summary-bar",
+        )
+        yield DataTable(id="pods", zebra_stripes=True, cursor_type="row")
+        yield Static("loading…", id="status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#pods", DataTable)
+        for column in POD_COLUMNS:
+            table.add_column(column, key=column)
+        self.load()
+
+    def action_reload(self) -> None:
+        self.load()
+
+    def load(self) -> None:
+        self.generation += 1
+        self.fetch(self.generation)
+
+    @work(thread=True, exclusive=True)
+    def fetch(self, generation: int) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        try:
+            pods = app.client.pods(self.context, self.namespace)
+        except Exception as exc:  # noqa: BLE001 - the screen must show why, not stay blank
+            self.app.call_from_thread(self.fail, str(exc) or exc.__class__.__name__, generation)
+            return
+        self.app.call_from_thread(self.show, pods, generation)
+
+    def fail(self, message: str, generation: int) -> None:
+        if self.is_attached and generation == self.generation:
+            palette = self.app.palette  # type: ignore[attr-defined]
+            self.query_one("#status", Static).update(f"[{palette.dead}]▲ {escape(message)}[/]")
+
+    def show(self, pods: tuple[PodDetail, ...], generation: int) -> None:
+        """Drop a superseded reload so a slow reply cannot bury a fresh pod list."""
+        if not self.is_attached or generation != self.generation:
+            return
+        palette: Palette = self.app.palette  # type: ignore[attr-defined]
+        table = self.query_one("#pods", DataTable)
+        table.clear()
+        for pod in pods:
+            colour = palette.text if pod.healthy else palette.dead
+            restarts = str(pod.restarts)
+            if pod.last_issue:
+                restarts += f" ({pod.last_issue})"
+            table.add_row(
+                Text(pod.name, style=colour),
+                Text(pod.ready, style=colour),
+                Text(pod.status, style=palette.alive if pod.healthy else palette.dead),
+                Text(restarts, style=palette.warning if pod.restarts else palette.muted),
+                Text(duration(pod.age_seconds), style=palette.text),
+                Text(pod.cpu or "-", style=palette.text if pod.cpu else palette.muted),
+                Text(pod.memory or "-", style=palette.text if pod.memory else palette.muted),
+                Text("  ".join(short_image(image) for image in pod.images), style=palette.accent),
+                Text(pod.node or "-", style=palette.muted),
+            )
+
+        unhealthy = sum(1 for pod in pods if not pod.healthy)
+        restarted = sum(pod.restarts for pod in pods)
+        measured = sum(1 for pod in pods if pod.cpu)
+        segments = [
+            f"[bold {palette.text}]{plural(len(pods), 'pod')}[/]",
+            f"[{palette.muted}]full context[/] [{palette.text}]{escape(self.context)}[/]",
+        ]
+        if unhealthy:
+            segments.insert(1, f"[{palette.dead}]▲ {unhealthy} unhealthy[/]")
+        if restarted:
+            segments.insert(1, f"[{palette.warning}]↻ {restarted} restarts[/]")
+        if pods and not measured:
+            segments.append(f"[{palette.muted}]no metrics-server[/]")
+        elif pods and measured < len(pods):
+            segments.append(f"[{palette.muted}]metrics for {measured} of {len(pods)} pods[/]")
         self.query_one("#status", Static).update(joined(segments, palette))
 
 

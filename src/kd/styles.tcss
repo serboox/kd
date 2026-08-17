@@ -138,3 +138,20 @@ Footer {
     padding: 1 2;
     color: $foreground 60%;
 }
+
+#pods {
+    height: 1fr;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+#pods > .datatable--header {
+    background: $panel;
+    color: $foreground;
+    text-style: bold;
+}
+
+#pods > .datatable--cursor {
+    background: $primary;
+    color: $background;
+}
