@@ -1,0 +1,27 @@
+[tools]
+python = "3.13"
+uv = "latest"
+
+[tasks.install]
+description = "Create the virtualenv and install every dependency"
+run = "uv sync"
+
+[tasks.run]
+description = "Launch kd"
+run = "uv run kd"
+
+[tasks.test]
+description = "Run the test suite"
+run = "uv run pytest"
+
+[tasks.lint]
+description = "Lint and check formatting"
+run = ["uv run ruff check", "uv run ruff format --check ."]
+
+[tasks.fmt]
+description = "Format the code"
+run = "uv run ruff format ."
+
+[tasks.check]
+description = "Everything CI would run"
+depends = ["lint", "test"]

@@ -258,11 +258,15 @@ class KubectlClient:
         payload = _try_parse_json(result.stdout)
         if payload is not None and (result.returncode == 0 or payload.get("items") is not None):
             counts, pods = count_items(payload, kinds)
+            denied = _unavailable_kinds(result.stderr, kinds)
+            for kind in kinds:
+                if kind.label in denied:
+                    counts.pop(kind.kind, None)
             return ContextReport(
                 context=context,
                 pods=summarize_pods(pods),
                 counts=counts,
-                unavailable=missing + _unavailable_kinds(result.stderr, kinds),
+                unavailable=missing + denied,
                 error=None,
             )
         return self._report_per_kind(context, namespace, _clean_error(result.stderr))

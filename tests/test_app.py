@@ -6,7 +6,8 @@ from textual.geometry import Region
 
 from kd.app import ContextBlock, KdApp, NamespaceScreen, ReportScreen
 from kd.kube import ContextReport, Inventory, NamespaceEntry, summarize_pods
-from kd.state import CollapseState
+from kd.state import UiState
+from kd.theme import THEME_NAMES, palette_of
 
 PROD = "gke_acme_europe-west4_ams-prod-gcp"
 QA = "gke_acme_europe-west4_ams-qa-gcp"
@@ -55,6 +56,13 @@ def painted_text(widget):
     assert size.width > 0 and size.height > 0, f"{widget} painted nothing"
     region = Region(0, 0, size.width, size.height)
     return "\n".join(strip.text for strip in widget.render_lines(region))
+
+
+def control_text(widget):
+    """Painted text of a composite widget, whose own canvas holds only its children."""
+    parts = [painted_text(widget)]
+    parts += [painted_text(child) for child in widget.walk_children() if child.outer_size.area]
+    return " ".join(parts)
 
 
 def option_ids(option_list):
@@ -106,7 +114,8 @@ async def test_selecting_namespace_renders_one_block_per_matching_context_only()
         assert sorted(client.report_calls) == [(PROD, "api"), (QA, "api")]
 
         blocks = app.screen.query(".block")
-        assert [block.border_title for block in blocks] == ["ams-prod-gcp", "ams-qa-gcp"]
+        assert "ams-prod-gcp" in painted_text(blocks[0])
+        assert "ams-qa-gcp" in painted_text(blocks[1])
 
         rendered = painted_text(blocks[0])
         assert "1 alive" in rendered
@@ -225,22 +234,26 @@ async def test_arrow_keys_do_not_disturb_the_typed_filter():
 
 
 @pytest.mark.asyncio
-async def test_the_kubernetes_theme_is_active():
+async def test_the_plain_theme_is_the_default_and_kubernetes_is_available():
     app = KdApp(client=FakeClient())
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app.theme == "kubernetes"
+        assert app.theme == "plain"
+        assert app.current_theme.background == "#000000"
+
+        app.use_theme("kubernetes")
+        await pilot.pause()
         assert app.current_theme.primary == "#326CE5"
 
 
 @pytest.fixture
 def collapse(tmp_path):
-    return CollapseState(tmp_path / "state.json")
+    return UiState(tmp_path / "state.json")
 
 
 @pytest.mark.asyncio
 async def test_arrow_keys_walk_the_context_blocks(collapse):
-    app = KdApp(client=FakeClient(), namespace="api", collapse=collapse)
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -263,7 +276,7 @@ async def test_arrow_keys_walk_the_context_blocks(collapse):
 
 @pytest.mark.asyncio
 async def test_space_folds_a_block_and_the_choice_survives_reopening(collapse):
-    app = KdApp(client=FakeClient(), namespace="api", collapse=collapse)
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -290,14 +303,14 @@ async def test_space_folds_a_block_and_the_choice_survives_reopening(collapse):
 @pytest.mark.asyncio
 async def test_folded_blocks_are_remembered_between_runs(tmp_path):
     state = tmp_path / "state.json"
-    app = KdApp(client=FakeClient(), namespace="api", collapse=CollapseState(state))
+    app = KdApp(client=FakeClient(), namespace="api", state=UiState(state))
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
         await pilot.press("space")
         await pilot.pause()
 
-    reopened = KdApp(client=FakeClient(), namespace="api", collapse=CollapseState(state))
+    reopened = KdApp(client=FakeClient(), namespace="api", state=UiState(state))
     async with reopened.run_test(size=(120, 40)) as pilot:
         await reopened.workers.wait_for_complete()
         await pilot.pause()
@@ -309,7 +322,7 @@ async def test_folded_blocks_are_remembered_between_runs(tmp_path):
 @pytest.mark.asyncio
 async def test_r_refreshes_only_the_focused_context_while_shift_r_refreshes_all(collapse):
     client = FakeClient()
-    app = KdApp(client=client, namespace="api", collapse=collapse)
+    app = KdApp(client=client, namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -332,31 +345,37 @@ async def test_r_refreshes_only_the_focused_context_while_shift_r_refreshes_all(
 
 @pytest.mark.asyncio
 async def test_the_status_line_carries_the_refresh_interval_and_the_age(collapse):
-    app = KdApp(client=FakeClient(), namespace="api", collapse=collapse)
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
     async with app.run_test(size=(140, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
 
         status = painted_text(app.screen.query_one("#status"))
-        assert "auto-refresh every 30s" in status
+        assert "auto-refresh 30s" in status
         assert "updated " in status
+        assert "30s" in control_text(app.screen.query_one("#interval")), (
+            "the interval must be visible as a control, not only as a hidden key"
+        )
+        assert "auto-refresh every" in painted_text(app.screen.query_one("#interval-label"))
 
         await pilot.press("i")
         await pilot.pause()
-        assert "auto-refresh every 60s" in painted_text(app.screen.query_one("#status"))
+        assert "auto-refresh 1m" in painted_text(app.screen.query_one("#status"))
+        assert app.screen.query_one("#interval").value == 60
 
         await pilot.press("i")
         await pilot.pause()
-        assert "auto-refresh every 300s" in painted_text(app.screen.query_one("#status"))
+        assert "auto-refresh 5m" in painted_text(app.screen.query_one("#status"))
 
         await pilot.press("i")
         await pilot.pause()
         assert "auto-refresh off" in painted_text(app.screen.query_one("#status"))
+        assert app.screen.auto_timer is None
 
 
 @pytest.mark.asyncio
 async def test_a_context_with_pods_that_do_not_come_up_is_flagged_red(collapse):
-    app = KdApp(client=FakeClient(), namespace="api", collapse=collapse)
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -405,7 +424,7 @@ class ExplodingClient(FakeClient):
 
 @pytest.mark.asyncio
 async def test_an_unexpected_client_failure_surfaces_instead_of_hanging_on_loading(collapse):
-    app = KdApp(client=ExplodingClient(), namespace="api", collapse=collapse)
+    app = KdApp(client=ExplodingClient(), namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -419,7 +438,7 @@ async def test_an_unexpected_client_failure_surfaces_instead_of_hanging_on_loadi
 @pytest.mark.asyncio
 async def test_a_superseded_refresh_cannot_overwrite_a_newer_one(collapse):
     client = SlowClient()
-    app = KdApp(client=client, namespace="api", collapse=collapse)
+    app = KdApp(client=client, namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         while not client.has_gates_for(1):
@@ -447,7 +466,7 @@ async def test_a_superseded_refresh_cannot_overwrite_a_newer_one(collapse):
 @pytest.mark.asyncio
 async def test_leaving_the_report_screen_stops_its_timers_and_workers(collapse):
     client = SlowClient()
-    app = KdApp(client=client, namespace="api", collapse=collapse)
+    app = KdApp(client=client, namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         while not client.has_gates_for(1):
@@ -463,3 +482,217 @@ async def test_leaving_the_report_screen_stops_its_timers_and_workers(collapse):
         await pilot.pause()
 
         assert isinstance(app.screen, NamespaceScreen)
+
+
+@pytest.mark.asyncio
+async def test_folded_contexts_are_skipped_by_refresh_all(collapse):
+    client = FakeClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        client.report_calls.clear()
+
+        await pilot.press("R")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert client.report_calls == [(QA, "api")], "the folded context must be left alone"
+
+
+@pytest.mark.asyncio
+async def test_auto_refresh_skips_folded_contexts(collapse):
+    client = FakeClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        client.report_calls.clear()
+
+        app.screen.reload_all()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert [context for context, _ in client.report_calls] == [QA]
+
+
+@pytest.mark.asyncio
+async def test_r_still_refreshes_a_folded_context_on_demand(collapse):
+    client = FakeClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        client.report_calls.clear()
+
+        await pilot.press("r")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert client.report_calls == [(PROD, "api")]
+
+
+@pytest.mark.asyncio
+async def test_unfolding_a_context_refreshes_it_at_once(collapse):
+    client = FakeClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("space")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        client.report_calls.clear()
+
+        await pilot.press("space")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert client.report_calls == [(PROD, "api")]
+        assert not app.screen.query(ContextBlock)[0].collapsed
+
+
+@pytest.mark.asyncio
+async def test_the_interval_control_drives_the_timer_and_is_remembered(tmp_path):
+    path = tmp_path / "state.json"
+    app = KdApp(client=FakeClient(), namespace="api", state=UiState(path))
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        select = app.screen.query_one("#interval")
+        assert select.value == 30
+
+        select.value = 5
+        await pilot.pause()
+        assert app.screen.interval == 5
+        assert app.screen.auto_timer is not None
+        assert "5s" in control_text(select)
+
+    reopened = KdApp(client=FakeClient(), namespace="api", state=UiState(path))
+    async with reopened.run_test(size=(140, 40)) as pilot:
+        await reopened.workers.wait_for_complete()
+        await pilot.pause()
+        assert reopened.screen.query_one("#interval").value == 5
+        assert reopened.screen.interval == 5
+
+
+@pytest.mark.asyncio
+async def test_eleven_themes_are_available_including_cyberpunk(collapse):
+    app = KdApp(client=FakeClient(), state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        assert len(THEME_NAMES) == 12
+        assert "cyberpunk" in THEME_NAMES
+        assert app.theme == "plain"
+
+        picker = app.screen.query_one("#theme")
+        assert [value for _, value in picker._options] == list(THEME_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_switching_theme_repaints_the_report_and_is_remembered(tmp_path):
+    path = tmp_path / "state.json"
+    app = KdApp(client=FakeClient(), namespace="api", state=UiState(path))
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        block = app.screen.query(ContextBlock)[0]
+        assert block.palette is palette_of("plain")
+
+        app.screen.query_one("#theme").value = "cyberpunk"
+        await pilot.pause()
+
+        assert app.theme == "cyberpunk"
+        assert block.palette is palette_of("cyberpunk")
+        border = block.styles.border_top[1]
+        assert border.r > 200 and border.g < 80, "the cyberpunk error colour must be in use"
+
+    reopened = KdApp(client=FakeClient(), namespace="api", state=UiState(path))
+    async with reopened.run_test(size=(140, 40)) as pilot:
+        await reopened.workers.wait_for_complete()
+        await pilot.pause()
+        assert reopened.theme == "cyberpunk"
+        assert reopened.screen.query_one("#theme").value == "cyberpunk"
+
+
+@pytest.mark.asyncio
+async def test_the_theme_key_cycles_through_every_theme(collapse):
+    app = KdApp(client=FakeClient(), state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        seen = [app.theme]
+        for _ in range(len(THEME_NAMES) - 1):
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            seen.append(app.theme)
+
+        assert sorted(seen) == sorted(THEME_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_the_theme_key_works_while_the_namespace_filter_has_focus(collapse):
+    app = KdApp(client=FakeClient(), state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.press("a")
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+
+        assert app.theme != "plain"
+        assert app.screen.query_one("#filter").value == "a", "typing must survive the shortcut"
+
+
+@pytest.mark.asyncio
+async def test_the_header_shows_a_health_tally(collapse):
+    app = KdApp(client=BrokenClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        tally = painted_text(app.screen.query_one("#health"))
+        assert "1 healthy" in tally
+        assert "1 down" in tally
+
+
+@pytest.mark.asyncio
+async def test_the_health_tally_counts_contexts_that_are_still_loading(collapse):
+    client = SlowClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        while not client.has_gates_for(1):
+            await pilot.pause()
+
+        assert "2 loading" in painted_text(app.screen.query_one("#health"))
+
+        client.release(1)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        tally = painted_text(app.screen.query_one("#health"))
+        assert "2 healthy" in tally
+        assert "loading" not in tally

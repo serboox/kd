@@ -1,23 +1,28 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 from rich.markup import escape
 from textual import events, on, work
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Footer, Header, Input, OptionList, Static
+from textual.widgets import Footer, Header, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from .kube import ContextReport, Inventory, KubectlClient, KubectlError, short_context
-from .render import ago, health, report_markup, summary_line
-from .state import CollapseState
-from .theme import DEAD, KUBERNETES_THEME, MUTED
+from .render import ago, health, health_colour, report_markup, summary_line
+from .state import UiState
+from .theme import DEFAULT_SKIN, SKINS, THEME_NAMES, Palette, palette_of
 
 REFRESH_INTERVALS: tuple[int, ...] = (0, 5, 10, 30, 60, 300)
 DEFAULT_INTERVAL = 30
+INTERVAL_LABELS: dict[int, str] = {0: "off", 5: "5s", 10: "10s", 30: "30s", 60: "1m", 300: "5m"}
+
+HELM = "⎈"
+SEPARATOR = "│"
 
 LIST_NAVIGATION = {
     "up": "cursor_up",
@@ -33,6 +38,10 @@ def plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def joined(segments: list[str], palette: Palette) -> str:
+    return f"  [{palette.muted}]{SEPARATOR}[/]  ".join(segments)
+
+
 @dataclass
 class Scan:
     contexts: tuple[str, ...] = ()
@@ -40,14 +49,48 @@ class Scan:
     error: str | None = None
 
 
+def known_interval(seconds: int) -> int:
+    return seconds if seconds in REFRESH_INTERVALS else DEFAULT_INTERVAL
+
+
+def known_theme(name: str) -> str:
+    return name if name in SKINS else DEFAULT_SKIN
+
+
+class ThemePicker(Horizontal):
+    """The theme control, identical wherever it appears."""
+
+    def __init__(self, current: str) -> None:
+        super().__init__(id="theme-bar")
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        yield Label(f"{HELM} theme", id="theme-label")
+        yield Select(
+            [(name, name) for name in THEME_NAMES],
+            value=self.current,
+            allow_blank=False,
+            compact=True,
+            id="theme",
+        )
+
+
 class NamespaceScreen(Screen):
     BINDINGS = [
         ("escape", "app.quit", "Quit"),
-        ("r", "rescan", "Rescan"),
+        ("ctrl+r", "rescan", "Rescan"),
     ]
 
+    scan_error: str | None = None
+
     def compose(self) -> ComposeResult:
+        app: KdApp = self.app  # type: ignore[assignment]
         yield Header()
+        yield Horizontal(
+            Static(f"{HELM} [bold]kd[/bold]  namespaces across every context", id="brand"),
+            ThemePicker(known_theme(app.state.theme)),
+            id="brand-bar",
+        )
         yield Input(placeholder="filter namespaces…", id="filter")
         yield OptionList(id="namespaces")
         yield Static("scanning contexts…", id="status")
@@ -74,47 +117,67 @@ class NamespaceScreen(Screen):
     def apply(self, scan: Scan) -> None:
         if not self.is_attached:
             return
+        app: KdApp = self.app  # type: ignore[assignment]
+        palette = app.palette
         status = self.query_one("#status", Static)
-        if scan.error or scan.inventory is None:
-            status.update(f"[red]{escape(scan.error or 'no data')}[/red]")
+        self.scan_error = scan.error or (None if scan.inventory else "no data")
+        if self.scan_error is not None:
+            status.update(f"[{palette.dead}]▲ {escape(self.scan_error)}[/]")
             return
 
-        app: KdApp = self.app  # type: ignore[assignment]
         app.inventory = scan.inventory
         app.scanned_contexts = scan.contexts
         self.refresh_options()
-
-        unreachable = ", ".join(
-            f"{escape(short_context(ctx))} ({escape(reason)})"
-            for ctx, reason in scan.inventory.errors.items()
-        )
-        total = len(scan.inventory.namespaces)
-        message = f"{total} namespaces across all reachable contexts"
-        if unreachable:
-            message += f"  ·  [red]unreachable: {unreachable}[/red]"
-        status.update(message)
+        self.repaint()
 
         if app.startup_namespace:
             namespace = app.startup_namespace
             app.startup_namespace = None
             self.open_namespace(namespace)
 
+    def repaint(self) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        palette = app.palette
+        if self.scan_error is not None:
+            self.query_one("#status", Static).update(
+                f"[{palette.dead}]▲ {escape(self.scan_error)}[/]"
+            )
+            return
+        if app.inventory is None:
+            return
+        segments = [
+            f"[bold {palette.text}]{len(app.inventory.namespaces)}[/] "
+            f"[{palette.muted}]namespaces[/]",
+            f"[bold {palette.text}]{len(app.scanned_contexts)}[/] "
+            f"[{palette.muted}]contexts scanned[/]",
+        ]
+        for context, reason in app.inventory.errors.items():
+            segments.append(
+                f"[{palette.dead}]▲ {escape(short_context(context))}[/] "
+                f"[{palette.muted}]{escape(reason)}[/]"
+            )
+        self.query_one("#status", Static).update(joined(segments, palette))
+        self.refresh_options()
+
     def refresh_options(self) -> None:
         app: KdApp = self.app  # type: ignore[assignment]
+        palette = app.palette
         needle = self.query_one("#filter", Input).value.strip().lower()
         options = self.query_one("#namespaces", OptionList)
+        highlighted = options.highlighted
         options.clear_options()
         if app.inventory is None:
             return
         for entry in app.inventory.namespaces:
             if needle and needle not in entry.name.lower():
                 continue
-            label = (
-                f"{escape(f'{entry.name:<40}')} [dim]{plural(len(entry.contexts), 'context')}[/dim]"
+            name = escape(f"{entry.name:<42}")
+            count = plural(len(entry.contexts), "context")
+            options.add_option(
+                Option(f"{name}[{palette.muted}]{HELM} {count}[/]", id=entry.name),
             )
-            options.add_option(Option(label, id=entry.name))
         if options.option_count:
-            options.highlighted = 0
+            options.highlighted = min(highlighted or 0, options.option_count - 1)
 
     def on_key(self, event: events.Key) -> None:
         """Arrow keys walk the list while the filter keeps the focus and the typing."""
@@ -154,12 +217,12 @@ class ContextBlock(Static):
 
     can_focus = True
 
-    def __init__(self, context: str, collapsed: bool) -> None:
+    def __init__(self, context: str, collapsed: bool, palette: Palette) -> None:
         super().__init__("", classes="block")
         self.context = context
         self.report: ContextReport | None = None
         self.collapsed = collapsed
-        self.border_title = escape(short_context(context))
+        self.palette = palette
         self.refreshing = True
 
     def on_mount(self) -> None:
@@ -178,24 +241,35 @@ class ContextBlock(Static):
         self.collapsed = not self.collapsed
         self.redraw()
 
+    def restyle(self, palette: Palette) -> None:
+        self.palette = palette
+        self.redraw()
+
     def redraw(self) -> None:
         report = self.report
-        self.set_class(report is not None and health(report) == "down", "failing")
-        self.set_class(report is not None and health(report) == "busy", "settling")
+        state = health(report) if report is not None else "unknown"
+        self.set_class(state == "down", "failing")
+        self.set_class(state == "busy", "settling")
         self.set_class(self.collapsed, "collapsed")
 
         if report is None:
-            self.update(f"[{MUTED}]loading…[/{MUTED}]")
+            self.update(f"[{self.palette.muted}]loading…[/]")
         elif self.collapsed:
-            self.update(summary_line(report))
+            self.update(summary_line(report, self.palette))
         else:
-            self.update(report_markup(report))
+            self.update(report_markup(report, self.palette))
+        self.retitle(state)
         self.retime()
+
+    def retitle(self, state: str) -> None:
+        colour = health_colour(state, self.palette) if self.report else self.palette.muted
+        fold = "▸" if self.collapsed else "▾"
+        name = escape(short_context(self.context))
+        self.border_title = f"[{colour}]●[/] [bold]{name}[/bold] [{self.palette.muted}]{fold}[/]"
 
     def retime(self) -> None:
         age = "refreshing…" if self.refreshing else ago(self.age)
-        marker = "▸ " if self.collapsed else ""
-        self.border_subtitle = escape(f"{marker}{self.context}  ·  {age}")
+        self.border_subtitle = escape(f"{self.context}  ·  {age}")
 
     @property
     def age(self) -> float | None:
@@ -207,12 +281,13 @@ class ContextBlock(Static):
 class ReportScreen(Screen):
     BINDINGS = [
         ("escape", "app.pop_screen", "Namespaces"),
-        ("up", "move(-1)", "Prev context"),
-        ("down", "move(1)", "Next context"),
+        ("up", "move(-1)", "Prev"),
+        ("down", "move(1)", "Next"),
         ("space,enter", "toggle", "Fold"),
         ("r", "reload_one", "Refresh one"),
         ("R", "reload_all", "Refresh all"),
-        ("i", "cycle_interval", "Auto"),
+        ("i", "cycle_interval", "Interval"),
+        ("t", "app.cycle_theme", "Theme"),
         ("q", "app.quit", "Quit"),
     ]
 
@@ -220,6 +295,7 @@ class ReportScreen(Screen):
         super().__init__()
         self.namespace = namespace
         self.contexts: tuple[str, ...] = ()
+        self.empty_notice: Static | None = None
         self.last_refresh: float | None = None
         self.interval_index = 0
         self.auto_timer = None
@@ -227,28 +303,48 @@ class ReportScreen(Screen):
         self.generation: dict[str, int] = {}
 
     def compose(self) -> ComposeResult:
+        app: KdApp = self.app  # type: ignore[assignment]
         yield Header()
-        yield Static(f"namespace [bold]{escape(self.namespace)}[/bold]", id="summary")
+        yield Horizontal(
+            Static(f"{HELM} [bold]{escape(self.namespace)}[/bold]", id="summary"),
+            Static("", id="health"),
+            Label("auto-refresh every", id="interval-label"),
+            Select(
+                [(INTERVAL_LABELS[seconds], seconds) for seconds in REFRESH_INTERVALS],
+                value=known_interval(app.state.refresh_interval),
+                allow_blank=False,
+                compact=True,
+                id="interval",
+            ),
+            ThemePicker(known_theme(app.state.theme)),
+            id="summary-bar",
+        )
         yield VerticalScroll(id="blocks")
         yield Static("loading…", id="status")
         yield Footer()
 
     def on_mount(self) -> None:
         app: KdApp = self.app  # type: ignore[assignment]
-        self.interval_index = app.interval_index
+        self.interval_index = self.index_of(known_interval(app.state.refresh_interval))
         self.contexts = app.inventory.contexts_with(self.namespace) if app.inventory else ()
         blocks = self.query_one("#blocks", VerticalScroll)
         if not self.contexts:
-            blocks.mount(
-                Static(f"[{MUTED}]namespace not found in any context[/{MUTED}]", classes="empty")
-            )
+            self.empty_notice = Static(classes="empty")
+            blocks.mount(self.empty_notice)
+            self.paint_empty_notice()
         for context in self.contexts:
             blocks.mount(
-                ContextBlock(context, collapsed=app.collapse.is_collapsed(self.namespace, context))
+                ContextBlock(
+                    context,
+                    collapsed=app.state.is_collapsed(self.namespace, context),
+                    palette=app.palette,
+                )
             )
         self.clock_timer = self.set_interval(1.0, self.retime)
         self.apply_interval()
-        self.reload_all()
+        for block in self.blocks:
+            self.refresh_block(block)
+        self.update_status()
         if self.contexts:
             self.call_after_refresh(self.focus_block, 0)
 
@@ -261,9 +357,27 @@ class ReportScreen(Screen):
         self.clock_timer = None
         self.workers.cancel_group(self, "context")
 
+    @staticmethod
+    def index_of(seconds: int) -> int:
+        return REFRESH_INTERVALS.index(seconds) if seconds in REFRESH_INTERVALS else 0
+
     @property
     def blocks(self) -> list[ContextBlock]:
         return list(self.query(ContextBlock))
+
+    def paint_empty_notice(self) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        if self.empty_notice is not None:
+            self.empty_notice.update(
+                f"[{app.palette.muted}]this namespace exists in no reachable context[/]"
+            )
+
+    def repaint(self) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        for block in self.blocks:
+            block.restyle(app.palette)
+        self.paint_empty_notice()
+        self.update_status()
 
     def focus_block(self, index: int) -> None:
         blocks = self.blocks
@@ -286,7 +400,9 @@ class ReportScreen(Screen):
             return
         block.toggle()
         app: KdApp = self.app  # type: ignore[assignment]
-        app.collapse.set_collapsed(self.namespace, block.context, block.collapsed)
+        app.state.set_collapsed(self.namespace, block.context, block.collapsed)
+        if not block.collapsed:
+            self.refresh_block(block)
         self.update_status()
 
     def focused_block(self) -> ContextBlock | None:
@@ -295,22 +411,35 @@ class ReportScreen(Screen):
     def action_reload_one(self) -> None:
         block = self.focused_block()
         if block is not None:
-            block.mark_refreshing()
-            self.reload_context(block.context)
+            self.refresh_block(block)
+
+    def refresh_block(self, block: ContextBlock) -> None:
+        block.mark_refreshing()
+        self.reload_context(block.context)
 
     def action_reload_all(self) -> None:
         self.reload_all()
 
     def reload_all(self) -> None:
+        """Folded contexts are out of sight and stay untouched until unfolded."""
         for block in self.blocks:
-            block.mark_refreshing()
-        for context in self.contexts:
-            self.reload_context(context)
+            if not block.collapsed:
+                self.refresh_block(block)
 
     def action_cycle_interval(self) -> None:
+        following = REFRESH_INTERVALS[(self.interval_index + 1) % len(REFRESH_INTERVALS)]
+        self.query_one("#interval", Select).value = following
+
+    @on(Select.Changed, "#interval")
+    def on_interval_changed(self, event: Select.Changed) -> None:
+        self.use_interval(int(event.value))
+
+    def use_interval(self, seconds: int) -> None:
+        if seconds not in REFRESH_INTERVALS or seconds == self.interval:
+            return
         app: KdApp = self.app  # type: ignore[assignment]
-        self.interval_index = (self.interval_index + 1) % len(REFRESH_INTERVALS)
-        app.interval_index = self.interval_index
+        self.interval_index = self.index_of(seconds)
+        app.state.set_refresh_interval(seconds)
         self.apply_interval()
         self.update_status()
 
@@ -349,6 +478,22 @@ class ReportScreen(Screen):
         self.last_refresh = time.monotonic()
         self.update_status()
 
+    def update_health(self, palette: Palette) -> None:
+        tally = Counter(
+            health(block.report) if block.report is not None else "loading" for block in self.blocks
+        )
+        chips = [
+            f"[{health_colour(state, palette)}]●[/] [{palette.muted}]{tally[state]} {label}[/]"
+            for state, label in (
+                ("ok", "healthy"),
+                ("busy", "settling"),
+                ("down", "down"),
+                ("loading", "loading"),
+            )
+            if tally[state]
+        ]
+        self.query_one("#health", Static).update("  ".join(chips))
+
     def retime(self) -> None:
         for block in self.blocks:
             block.retime()
@@ -358,6 +503,7 @@ class ReportScreen(Screen):
         if not self.is_attached:
             return
         app: KdApp = self.app  # type: ignore[assignment]
+        palette = app.palette
         reports = [block.report for block in self.blocks if block.report is not None]
         healthy = [report for report in reports if not report.error]
         broken = {report.context for report in reports if report.error}
@@ -367,34 +513,42 @@ class ReportScreen(Screen):
             for ctx in app.scanned_contexts
             if ctx not in self.contexts and ctx not in unreachable
         ]
-        auto = f"every {self.interval}s" if self.interval else "off"
+        folded = sum(1 for block in self.blocks if block.collapsed)
         age = ago(None if self.last_refresh is None else time.monotonic() - self.last_refresh)
+        self.update_health(palette)
 
-        status = (
-            f"{plural(len(healthy), 'context')} with [bold]{escape(self.namespace)}[/bold]"
-            f"  ·  auto-refresh {auto}  ·  updated {age}"
-        )
-        down = [escape(short_context(ctx)) for ctx in sorted(broken)]
-        if down:
-            status += f"  ·  [{DEAD}]down: {', '.join(down)}[/{DEAD}]"
-        if absent:
-            status += f"  ·  [{MUTED}]absent in: {', '.join(absent)}[/{MUTED}]"
+        segments = [
+            f"[bold {palette.text}]{plural(len(healthy), 'context')}[/] "
+            f"[{palette.muted}]with[/] [bold {palette.text}]{escape(self.namespace)}[/]",
+            f"[{palette.muted}]auto-refresh[/] [{palette.accent}]"
+            f"{INTERVAL_LABELS[self.interval]}[/]",
+            f"[{palette.muted}]updated[/] [{palette.text}]{age}[/]",
+        ]
+        if folded:
+            segments.append(f"[{palette.muted}]▸ {folded} folded (not refreshed)[/]")
+        if broken:
+            names = ", ".join(escape(short_context(ctx)) for ctx in sorted(broken))
+            segments.append(f"[{palette.dead}]▲ down: {names}[/]")
         if unreachable - broken:
             names = ", ".join(escape(short_context(ctx)) for ctx in sorted(unreachable - broken))
-            status += f"  ·  [{DEAD}]unreachable: {names}[/{DEAD}]"
-        self.query_one("#status", Static).update(status)
+            segments.append(f"[{palette.dead}]▲ unreachable: {names}[/]")
+        if absent:
+            segments.append(f"[{palette.muted}]absent in: {', '.join(absent)}[/]")
+        self.query_one("#status", Static).update(joined(segments, palette))
 
 
 class KdApp(App[None]):
     CSS_PATH = "styles.tcss"
     TITLE = "kd"
+    SUB_TITLE = "one namespace, every context"
+    BINDINGS = [("ctrl+t", "cycle_theme", "Theme")]
 
     def __init__(
         self,
         client: KubectlClient,
         namespace: str | None = None,
         contexts: list[str] | None = None,
-        collapse: CollapseState | None = None,
+        state: UiState | None = None,
     ) -> None:
         super().__init__()
         self.client = client
@@ -402,10 +556,39 @@ class KdApp(App[None]):
         self.startup_namespace = namespace
         self.inventory: Inventory | None = None
         self.scanned_contexts: tuple[str, ...] = ()
-        self.collapse = collapse or CollapseState()
-        self.interval_index = REFRESH_INTERVALS.index(DEFAULT_INTERVAL)
+        self.state = state or UiState(
+            default_interval=DEFAULT_INTERVAL,
+            default_theme=DEFAULT_SKIN,
+            known_intervals=REFRESH_INTERVALS,
+            known_themes=SKINS,
+        )
+
+    @property
+    def palette(self) -> Palette:
+        return palette_of(self.theme)
 
     def on_mount(self) -> None:
-        self.register_theme(KUBERNETES_THEME)
-        self.theme = KUBERNETES_THEME.name
+        for skin in SKINS.values():
+            self.register_theme(skin.theme)
+        self.theme = known_theme(self.state.theme)
         self.push_screen(NamespaceScreen())
+
+    def action_cycle_theme(self) -> None:
+        following = THEME_NAMES[(THEME_NAMES.index(self.theme) + 1) % len(THEME_NAMES)]
+        self.use_theme(following)
+
+    @on(Select.Changed, "#theme")
+    def on_theme_changed(self, event: Select.Changed) -> None:
+        self.use_theme(str(event.value))
+
+    def use_theme(self, name: str) -> None:
+        if name not in SKINS or name == self.theme:
+            return
+        self.theme = name
+        self.state.set_theme(name)
+        for screen in self.screen_stack:
+            for picker in screen.query("#theme"):
+                picker.value = name
+            repaint = getattr(screen, "repaint", None)
+            if repaint is not None:
+                repaint()

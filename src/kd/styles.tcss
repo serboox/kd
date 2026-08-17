@@ -3,7 +3,7 @@ Screen {
 }
 
 Header {
-    background: $primary;
+    background: $panel;
     color: $foreground;
 }
 
@@ -12,7 +12,6 @@ Footer {
 }
 
 #filter {
-    dock: top;
     border: tall $primary;
     background: $surface;
 }
@@ -21,20 +20,62 @@ Footer {
     height: 1fr;
     border: round $primary;
     background: $surface;
+    scrollbar-size-vertical: 1;
 }
 
 #namespaces > .option-list--option-highlighted {
     background: $primary;
+    color: $background;
+    text-style: bold;
+}
+
+#summary-bar, #brand-bar {
+    dock: top;
+    height: 1;
+    background: $panel;
+}
+
+#brand {
+    width: 1fr;
+    padding: 0 1;
+    background: $panel;
+    color: $foreground;
+}
+
+#theme-bar {
+    width: auto;
+    height: 1;
+    background: $panel;
+}
+
+#theme-label {
+    padding: 0 1;
+    background: $panel;
+    color: $foreground;
+}
+
+#theme {
+    width: 14;
+    margin: 0 1 0 0;
+}
+
+#summary {
+    width: 1fr;
+    padding: 0 1;
+    background: $panel;
     color: $foreground;
     text-style: bold;
 }
 
-#summary {
-    dock: top;
+#interval-label {
     padding: 0 1;
-    background: $primary;
+    background: $panel;
     color: $foreground;
-    text-style: bold;
+}
+
+#interval {
+    width: 10;
+    margin: 0 1 0 0;
 }
 
 #status {
@@ -48,6 +89,14 @@ Footer {
     height: 1fr;
     padding: 0 1;
     background: $background;
+    scrollbar-size-vertical: 1;
+}
+
+#health {
+    width: auto;
+    height: 1;
+    padding: 0 2 0 0;
+    background: $panel;
 }
 
 .block {

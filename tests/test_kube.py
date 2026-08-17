@@ -87,9 +87,7 @@ def test_unavailable_kinds_matches_whole_words_only():
 
 
 def test_short_context_strips_provider_prefix():
-    assert short_context("gke_acme-prod_europe-west4_ams-prod-gcp") == (
-        "ams-prod-gcp"
-    )
+    assert short_context("gke_acme-prod_europe-west4_ams-prod-gcp") == "ams-prod-gcp"
     assert short_context("minikube") == "minikube"
 
 
@@ -199,3 +197,30 @@ def test_report_skips_kinds_the_cluster_does_not_serve(monkeypatch):
 
     client.report("ctx", "api")
     assert [call[0] for call in calls].count("api-resources") == 1
+
+
+def test_a_kind_the_rbac_denies_is_reported_as_unavailable_not_as_zero(monkeypatch):
+    from kd.kube import KubectlClient, ResourceKind
+
+    kinds = (
+        ResourceKind("pods", "Pod", "Pods"),
+        ResourceKind("secrets", "Secret", "Secrets"),
+    )
+    client = KubectlClient(kinds=kinds)
+
+    def fake_run(args, context=None):
+        if args[0] == "api-resources":
+            return StubProcess(stdout="pods\nsecrets\n")
+        body = '{"items": [{"kind": "Pod", "status": {"phase": "Running"}}]}'
+        return StubProcess(
+            stdout=body,
+            stderr='secrets is forbidden: User cannot list resource "secrets"',
+            returncode=1,
+        )
+
+    monkeypatch.setattr(client, "_run", fake_run)
+    report = client.report("ctx", "api")
+
+    assert report.unavailable == ("Secrets",)
+    assert "Secret" not in report.counts
+    assert report.counts["Pod"] == 1

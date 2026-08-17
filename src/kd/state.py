@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Collection
 from pathlib import Path
 
 
@@ -10,20 +11,45 @@ def default_state_path() -> Path:
     return Path(base) / "kd" / "state.json"
 
 
-class CollapseState:
-    """Remembers which context blocks are collapsed, per namespace, between runs."""
+class UiState:
+    """Remembers the refresh interval and which context blocks are folded, between runs."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        default_interval: int = 30,
+        default_theme: str = "plain",
+        known_intervals: Collection[int] | None = None,
+        known_themes: Collection[str] | None = None,
+    ) -> None:
         self.path = path or default_state_path()
         self._collapsed: dict[str, set[str]] = {}
+        self._interval = default_interval
+        self._theme = default_theme
+        self._known_intervals = known_intervals
+        self._known_themes = known_themes
+        if not self._allowed_interval(self._interval):
+            self._interval = next(iter(known_intervals or ()), 0)
+        if not self._allowed_theme(self._theme):
+            self._theme = next(iter(known_themes or ()), self._theme)
         self.load()
 
-    def load(self) -> None:
+    def _read(self) -> dict:
         try:
             raw = json.loads(self.path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return
-        collapsed = raw.get("collapsed") if isinstance(raw, dict) else None
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def load(self) -> None:
+        raw = self._read()
+        interval = raw.get("refresh_interval")
+        if isinstance(interval, int) and self._allowed_interval(interval):
+            self._interval = interval
+        theme = raw.get("theme")
+        if isinstance(theme, str) and self._allowed_theme(theme):
+            self._theme = theme
+        collapsed = raw.get("collapsed")
         if not isinstance(collapsed, dict):
             return
         self._collapsed = {
@@ -33,14 +59,28 @@ class CollapseState:
         }
 
     def save(self) -> None:
-        payload = {
-            "collapsed": {
+        """Merge on top of whatever is on disk, so a second kd instance keeps its own folds."""
+        payload = self._read()
+        stored = payload.get("collapsed")
+        collapsed = dict(stored) if isinstance(stored, dict) else {}
+        collapsed.update(
+            {
                 namespace: sorted(contexts)
                 for namespace, contexts in self._collapsed.items()
                 if contexts
             }
-        }
-        scratch = self.path.with_name(f"{self.path.name}.tmp")
+        )
+        for namespace, contexts in self._collapsed.items():
+            if not contexts:
+                collapsed.pop(namespace, None)
+        payload.update(
+            {
+                "theme": self._theme,
+                "refresh_interval": self._interval,
+                "collapsed": collapsed,
+            }
+        )
+        scratch = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             scratch.write_text(json.dumps(payload, indent=2, sort_keys=True))
@@ -58,3 +98,33 @@ class CollapseState:
         else:
             contexts.discard(context)
         self.save()
+
+    @property
+    def refresh_interval(self) -> int:
+        return self._interval
+
+    def set_refresh_interval(self, seconds: int) -> None:
+        if not self._allowed_interval(seconds):
+            return
+        self._interval = seconds
+        self.save()
+
+    @property
+    def theme(self) -> str:
+        return self._theme
+
+    def set_theme(self, name: str) -> None:
+        if not self._allowed_theme(name):
+            return
+        self._theme = name
+        self.save()
+
+    def _allowed_interval(self, seconds: int) -> bool:
+        if seconds < 0:
+            return False
+        return self._known_intervals is None or seconds in self._known_intervals
+
+    def _allowed_theme(self, name: str) -> bool:
+        if not name:
+            return False
+        return self._known_themes is None or name in self._known_themes
