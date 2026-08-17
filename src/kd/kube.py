@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -73,6 +74,7 @@ class ContextReport:
     counts: dict[str, int] = field(default_factory=dict)
     unavailable: tuple[str, ...] = ()
     error: str | None = None
+    updated_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass

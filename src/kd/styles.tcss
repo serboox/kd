@@ -1,43 +1,91 @@
 Screen {
-    background: $surface;
+    background: $background;
+}
+
+Header {
+    background: $primary;
+    color: $foreground;
+}
+
+Footer {
+    background: $panel;
 }
 
 #filter {
     dock: top;
-    border: tall $accent;
+    border: tall $primary;
+    background: $surface;
 }
 
 #namespaces {
     height: 1fr;
-    border: round $panel-lighten-2;
+    border: round $primary;
+    background: $surface;
+}
+
+#namespaces > .option-list--option-highlighted {
+    background: $primary;
+    color: $foreground;
+    text-style: bold;
 }
 
 #summary {
     dock: top;
     padding: 0 1;
-    background: $panel;
-    color: $text;
+    background: $primary;
+    color: $foreground;
+    text-style: bold;
 }
 
 #status {
     dock: bottom;
     padding: 0 1;
     background: $panel;
-    color: $text-muted;
+    color: $foreground;
 }
 
 #blocks {
     height: 1fr;
     padding: 0 1;
+    background: $background;
 }
 
 .block {
-    border: round $accent;
+    border: round $primary;
+    border-title-color: $secondary;
+    border-title-style: bold;
+    border-subtitle-color: $foreground 50%;
+    background: $surface;
     padding: 0 1;
     margin: 1 0 0 0;
     width: 1fr;
+    height: auto;
+}
+
+.block:focus {
+    border: thick $accent;
+    background: $panel;
+}
+
+.block.failing {
+    border: round $error;
+    border-title-color: $error;
+}
+
+.block.failing:focus {
+    border: thick $error;
+}
+
+.block.settling {
+    border: round $warning;
+    border-title-color: $warning;
+}
+
+.block.settling:focus {
+    border: thick $warning;
 }
 
 .empty {
     padding: 1 2;
+    color: $foreground 60%;
 }
