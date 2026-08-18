@@ -120,12 +120,13 @@ def report_markup(report: ContextReport, palette: Palette) -> str:
 
 
 def ago(seconds: float | None) -> str:
+    """Coarse on purpose: a per-second age would repaint the screen once a second for nothing."""
     if seconds is None:
         return "never"
-    if seconds < 1:
+    if seconds < 10:
         return "just now"
     if seconds < 60:
-        return f"{int(seconds)}s ago"
+        return f"{int(seconds // 10) * 10}s ago"
     if seconds < 3600:
         return f"{int(seconds // 60)}m ago"
     return f"{int(seconds // 3600)}h ago"

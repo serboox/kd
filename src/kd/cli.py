@@ -4,7 +4,7 @@ import argparse
 import sys
 
 from .app import KdApp
-from .kube import KubectlClient, KubectlError
+from .kube import AuthExpired, KubectlClient, KubectlError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,12 +40,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         client.contexts()
+    except AuthExpired as exc:
+        print(f"kd: {exc}", file=sys.stderr)
+        return 2
     except KubectlError as exc:
         print(f"kd: {exc}", file=sys.stderr)
         return 1
 
-    KdApp(client=client, namespace=args.namespace, contexts=args.contexts).run()
-    return 0
+    app = KdApp(client=client, namespace=args.namespace, contexts=args.contexts)
+    app.run()
+    return app.return_code or 0
 
 
 if __name__ == "__main__":

@@ -150,8 +150,23 @@ def test_run_turns_os_errors_into_kubectl_errors(monkeypatch):
     def explode(*args, **kwargs):
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(subprocess, "run", explode)
+    monkeypatch.setattr(subprocess, "Popen", explode)
     with pytest.raises(KubectlError):
+        client.contexts()
+
+
+def test_run_turns_a_missing_binary_into_a_kubectl_error(monkeypatch):
+    import subprocess
+
+    from kd.kube import KubectlClient, KubectlError
+
+    client = KubectlClient(binary="definitely-not-kubectl")
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "Popen", missing)
+    with pytest.raises(KubectlError, match="not found in PATH"):
         client.contexts()
 
 

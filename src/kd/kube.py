@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import signal
 import subprocess
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -10,11 +14,45 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-MAX_PARALLEL_CONTEXTS = 8
+# Every kubectl call against GKE forks a gcloud auth helper, so keep the fan-out modest.
+MAX_PARALLEL_CONTEXTS = 4
 
 
 class KubectlError(RuntimeError):
     pass
+
+
+class AuthExpired(KubectlError):
+    """Cloud credentials are gone. Retrying only spawns more auth helpers, so kd must stop."""
+
+
+# Saying "the login is gone" outright. A broken or missing auth plugin says something else.
+CREDENTIAL_MARKERS = (
+    "gcloud auth login",
+    "you do not currently have an active account",
+    "reauthentication failed",
+    "reauthentication required",
+    "invalid_grant",
+    "invalid_rapt",
+    "default credentials were not found",
+    "could not find default credentials",
+    "credentials have expired",
+)
+
+# Only a credential marker turns these into a verdict; alone they can mean a mangled plugin.
+PLUGIN_MARKERS = (
+    "gke-gcloud-auth-plugin",
+    "getting credentials: exec",
+)
+
+AUTH_ADVICE = "cloud credentials expired — run `gcloud auth login`, then start kd again"
+
+
+def auth_expired(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in CREDENTIAL_MARKERS) and any(
+        marker in lowered for marker in PLUGIN_MARKERS
+    )
 
 
 @dataclass(frozen=True)
@@ -97,6 +135,7 @@ class ContextReport:
     images: tuple[ImageGroup, ...] = ()
     unavailable: tuple[str, ...] = ()
     error: str | None = None
+    hopeless: bool = False
     updated_at: float = field(default_factory=time.monotonic)
 
 
@@ -342,6 +381,9 @@ class KubectlClient:
         self.binary = binary
         self.kinds = tuple(kinds)
         self._supported: dict[str, tuple[ResourceKind, ...]] = {}
+        self._metricless: set[str] = set()
+        self._running: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
 
     def _run(self, args: Sequence[str], context: str | None = None) -> subprocess.CompletedProcess:
         cmd = [self.binary]
@@ -351,19 +393,40 @@ class KubectlClient:
             cmd += ["--context", context, "--request-timeout", f"{self.timeout}s"]
         cmd += list(args)
         try:
-            return subprocess.run(
+            process = subprocess.Popen(  # noqa: S603 - cmd is built from our own arguments
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout + 10,
-                check=False,
+                start_new_session=True,
             )
         except FileNotFoundError as exc:
             raise KubectlError(f"{self.binary} not found in PATH") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise KubectlError(f"timed out after {self.timeout}s") from exc
         except OSError as exc:
             raise KubectlError(f"cannot run {self.binary}: {exc}") from exc
+
+        with self._lock:
+            self._running.add(process)
+        try:
+            stdout, stderr = process.communicate(timeout=self.timeout + 10)
+        except subprocess.TimeoutExpired as exc:
+            _kill(process)
+            raise KubectlError(f"timed out after {self.timeout}s") from exc
+        finally:
+            with self._lock:
+                self._running.discard(process)
+
+        if process.returncode != 0 and auth_expired(stderr):
+            raise AuthExpired(AUTH_ADVICE)
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+    def terminate_all(self) -> None:
+        """Kill what is still running, auth helpers included: they live in our process group."""
+        with self._lock:
+            running = list(self._running)
+            self._running.clear()
+        for process in running:
+            _kill(process)
 
     def contexts(self) -> list[str]:
         result = self._run(["config", "get-contexts", "-o", "name"])
@@ -386,12 +449,17 @@ class KubectlClient:
         found: dict[str, list[str]] = {}
         errors: dict[str, str] = {}
 
+        logged_out = 0
         for context, outcome in self._map(self.namespaces, contexts):
             if isinstance(outcome, Exception):
                 errors[context] = str(outcome)
+                logged_out += isinstance(outcome, AuthExpired)
                 continue
             for namespace in outcome:
                 found.setdefault(namespace, []).append(context)
+
+        if contexts and logged_out == len(contexts):
+            raise AuthExpired(AUTH_ADVICE)
 
         entries = tuple(
             NamespaceEntry(name=name, contexts=tuple(sorted(ctxs)))
@@ -454,7 +522,11 @@ class KubectlClient:
             payload = _try_parse_json(result.stdout)
             return payload if result.returncode == 0 else None
 
-        for kind, payload in self._map(fetch, self.kinds):
+        outcomes = self._map(fetch, self.kinds)
+        if any(isinstance(payload, AuthExpired) for _, payload in outcomes):
+            return ContextReport(context=context, error=AUTH_ADVICE, hopeless=True)
+
+        for kind, payload in outcomes:
             if not isinstance(payload, dict):
                 unavailable.append(kind.label)
                 continue
@@ -480,14 +552,23 @@ class KubectlClient:
         if payload is None:
             raise KubectlError(_clean_error(result.stderr) or "cannot list pods")
 
-        usage: dict[str, tuple[str, str]] = {}
+        return pod_details(payload.get("items") or [], self._usage(context, namespace))
+
+    def _usage(self, context: str, namespace: str) -> dict[str, tuple[str, str]]:
+        """Ask for metrics once per context. An empty namespace is no verdict on the metrics API."""
+        if context in self._metricless:
+            return {}
         try:
             top = self._run(["top", "pods", "-n", namespace, "--no-headers"], context=context)
+        except AuthExpired:
+            raise
         except KubectlError:
-            top = None
-        if top is not None and top.returncode == 0:
-            usage = parse_usage(top.stdout)
-        return pod_details(payload.get("items") or [], usage)
+            self._metricless.add(context)
+            return {}
+        if top.returncode != 0:
+            self._metricless.add(context)
+            return {}
+        return parse_usage(top.stdout)
 
     def reports(self, contexts: Sequence[str], namespace: str) -> list[ContextReport]:
         def build(context: str) -> ContextReport:
@@ -540,6 +621,16 @@ def _unavailable_kinds(stderr: str, kinds: Sequence[ResourceKind]) -> tuple[str,
     if not lowered:
         return ()
     return tuple(kind.label for kind in kinds if re.search(rf"\b{re.escape(kind.arg)}\b", lowered))
+
+
+def _kill(process: subprocess.Popen) -> None:
+    """Kill the whole group, or a kubectl dies while its gcloud helper keeps burning CPU."""
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.communicate(timeout=5)
 
 
 def _clean_error(stderr: str) -> str:

@@ -15,6 +15,7 @@ from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList,
 from textual.widgets.option_list import Option
 
 from .kube import (
+    AuthExpired,
     ContextReport,
     Inventory,
     KubectlClient,
@@ -38,6 +39,12 @@ from .theme import DEFAULT_SKIN, SKINS, THEME_NAMES, Palette, palette_of
 REFRESH_INTERVALS: tuple[int, ...] = (0, 5, 10, 30, 60, 300)
 DEFAULT_INTERVAL = 30
 INTERVAL_LABELS: dict[int, str] = {0: "off", 5: "5s", 10: "10s", 30: "30s", 60: "1m", 300: "5m"}
+
+MAX_CONTEXT_FAILURES = 3
+
+# Age labels move in ten-second steps, so a two-second tick is already finer than the text.
+FINE_CLOCK = 2.0
+COARSE_CLOCK = 15.0
 
 HELM = "⎈"
 SEPARATOR = "│"
@@ -121,9 +128,14 @@ class NamespaceScreen(Screen):
     @work(thread=True, exclusive=True)
     def scan(self) -> None:
         app: KdApp = self.app  # type: ignore[assignment]
+        if app.stopping:
+            return
         try:
             contexts = app.contexts or app.client.contexts()
             result = Scan(contexts=tuple(contexts), inventory=app.client.inventory(contexts))
+        except AuthExpired as exc:
+            self.app.call_from_thread(app.stop_for_error, str(exc))
+            return
         except (KubectlError, OSError) as exc:
             result = Scan(error=str(exc))
         self.app.call_from_thread(self.apply, result)
@@ -248,13 +260,15 @@ class ContextBlock(Static):
         self.collapsed = collapsed
         self.palette = palette
         self.refreshing = True
+        self.paused = False
 
     def on_mount(self) -> None:
         self.redraw()
 
-    def set_report(self, report: ContextReport) -> None:
+    def set_report(self, report: ContextReport, paused: bool = False) -> None:
         self.report = report
         self.refreshing = False
+        self.paused = paused
         self.redraw()
 
     def mark_refreshing(self) -> None:
@@ -294,8 +308,12 @@ class ContextBlock(Static):
     def retime(self) -> None:
         """Keep the age of the data visible; a refresh in flight is a note, not a replacement."""
         age = "loading…" if self.report is None else ago(self.age)
-        marker = " ↻" if self.refreshing else ""
-        self.border_subtitle = escape(f"{self.context}  ·  {age}{marker}")
+        marker = (
+            " ⏸ gave up, press r to retry" if self.paused else (" ↻" if self.refreshing else "")
+        )
+        subtitle = escape(f"{self.context}  ·  {age}{marker}")
+        if subtitle != self.border_subtitle:
+            self.border_subtitle = subtitle
 
     @property
     def age(self) -> float | None:
@@ -331,6 +349,10 @@ class ReportScreen(Screen):
         self.clock_timer = None
         self.generation: dict[str, int] = {}
         self.inflight: set[str] = set()
+        self.failures: Counter[str] = Counter()
+        self.paused: set[str] = set()
+        self.clock_period = FINE_CLOCK
+        self.status_text = ""
 
     def compose(self) -> ComposeResult:
         app: KdApp = self.app  # type: ignore[assignment]
@@ -371,7 +393,7 @@ class ReportScreen(Screen):
                     palette=app.palette,
                 )
             )
-        self.clock_timer = self.set_interval(1.0, self.retime)
+        self.clock_timer = self.set_interval(FINE_CLOCK, self.retime)
         self.apply_interval()
         for block in self.blocks:
             self.refresh_block(block)
@@ -470,12 +492,17 @@ class ReportScreen(Screen):
         return next((block for block in self.blocks if block.has_focus), None)
 
     def action_reload_one(self) -> None:
+        """An explicit retry is the only thing that revives a context kd gave up on."""
         block = self.focused_block()
-        if block is not None:
-            self.refresh_block(block)
+        if block is None:
+            return
+        self.paused.discard(block.context)
+        self.failures.pop(block.context, None)
+        self.refresh_block(block)
 
     def refresh_block(self, block: ContextBlock) -> None:
-        if block.context in self.inflight:
+        app: KdApp = self.app  # type: ignore[assignment]
+        if block.context in self.inflight or block.context in self.paused or app.stopping:
             return
         block.mark_refreshing()
         self.reload_context(block.context)
@@ -519,7 +546,8 @@ class ReportScreen(Screen):
 
     def reload_context(self, context: str) -> None:
         """A cluster slower than the refresh interval must not be restarted into starvation."""
-        if context in self.inflight:
+        app: KdApp = self.app  # type: ignore[assignment]
+        if context in self.inflight or context in self.paused or app.stopping:
             return
         generation = self.generation.get(context, 0) + 1
         self.generation[context] = generation
@@ -531,6 +559,8 @@ class ReportScreen(Screen):
         app: KdApp = self.app  # type: ignore[assignment]
         try:
             report = app.client.report(context, self.namespace)
+        except AuthExpired as exc:
+            report = ContextReport(context=context, error=str(exc), hopeless=True)
         except Exception as exc:  # noqa: BLE001 - a broken context must not hang on "refreshing"
             report = ContextReport(context=context, error=str(exc) or exc.__class__.__name__)
         self.app.call_from_thread(self.deliver, report, generation)
@@ -540,11 +570,30 @@ class ReportScreen(Screen):
         self.inflight.discard(report.context)
         if not self.is_attached or generation != self.generation.get(report.context):
             return
+        self.note_outcome(report)
         for block in self.blocks:
             if block.context == report.context:
-                block.set_report(report)
+                block.set_report(report, paused=report.context in self.paused)
         self.last_refresh = time.monotonic()
         self.update_status()
+
+    def note_outcome(self, report: ContextReport) -> None:
+        """Stop polling a context that keeps failing; spinning on it only burns CPU."""
+        if not report.error:
+            self.failures.pop(report.context, None)
+            self.paused.discard(report.context)
+            return
+
+        self.failures[report.context] += 1
+        hopeless = report.hopeless or self.failures[report.context] >= MAX_CONTEXT_FAILURES
+        if not hopeless:
+            return
+
+        self.paused.add(report.context)
+        app: KdApp = self.app  # type: ignore[assignment]
+        unusable = self.paused | set(app.inventory.errors if app.inventory else ())
+        if app.scanned_contexts and unusable.issuperset(app.scanned_contexts):
+            app.stop_for_error(f"every context is failing — last error: {report.error}")
 
     def update_health(self, palette: Palette) -> None:
         tally = Counter(
@@ -566,6 +615,22 @@ class ReportScreen(Screen):
         for block in self.blocks:
             block.retime()
         self.update_status()
+        self.pace_clock()
+
+    def pace_clock(self) -> None:
+        """Tick every second only while a second still changes what is on screen."""
+        wanted = COARSE_CLOCK if self.settled() else FINE_CLOCK
+        if wanted == self.clock_period or self.clock_timer is None:
+            return
+        self.clock_timer.stop()
+        self.clock_period = wanted
+        self.clock_timer = self.set_interval(wanted, self.retime)
+
+    def settled(self) -> bool:
+        """Nothing on screen will change within a second: no request out, every age coarse."""
+        if self.inflight:
+            return False
+        return all(block.age is not None and block.age >= 60 for block in self.blocks)
 
     def update_status(self) -> None:
         if not self.is_attached:
@@ -602,7 +667,11 @@ class ReportScreen(Screen):
             segments.append(f"[{palette.dead}]▲ unreachable: {names}[/]")
         if absent:
             segments.append(f"[{palette.muted}]absent in: {', '.join(absent)}[/]")
-        self.query_one("#status", Static).update(joined(segments, palette))
+
+        status = joined(segments, palette)
+        if status != self.status_text:
+            self.status_text = status
+            self.query_one("#status", Static).update(status)
 
 
 POD_COLUMNS = ("pod", "ready", "status", "restarts", "age", "cpu", "memory", "image", "node")
@@ -646,6 +715,9 @@ class PodScreen(Screen):
         self.load()
 
     def load(self) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        if app.stopping:
+            return
         self.generation += 1
         self.fetch(self.generation)
 
@@ -725,6 +797,8 @@ class KdApp(App[None]):
         self.startup_namespace = namespace
         self.inventory: Inventory | None = None
         self.scanned_contexts: tuple[str, ...] = ()
+        self.stopping = False
+        self.stop_message: str | None = None
         self.state = state or UiState(
             default_interval=DEFAULT_INTERVAL,
             default_theme=DEFAULT_SKIN,
@@ -741,6 +815,25 @@ class KdApp(App[None]):
             self.register_theme(skin.theme)
         self.theme = known_theme(self.state.theme)
         self.push_screen(NamespaceScreen())
+
+    def stop_for_error(self, message: str) -> None:
+        """Fail fast and say why. kd never spins in the hope that something recovers."""
+        if self.stopping:
+            return
+        self.stopping = True
+        self.stop_message = message
+        for screen in self.screen_stack:
+            for timer in (
+                getattr(screen, "auto_timer", None),
+                getattr(screen, "clock_timer", None),
+            ):
+                if timer is not None:
+                    timer.stop()
+            self.workers.cancel_node(screen)
+        terminate = getattr(self.client, "terminate_all", None)
+        if terminate is not None:
+            terminate()
+        self.exit(return_code=1, message=f"kd: {message}")
 
     def action_cycle_theme(self) -> None:
         following = THEME_NAMES[(THEME_NAMES.index(self.theme) + 1) % len(THEME_NAMES)]
