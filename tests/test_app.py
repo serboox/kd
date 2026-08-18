@@ -446,7 +446,27 @@ async def test_an_unexpected_client_failure_surfaces_instead_of_hanging_on_loadi
 
 
 @pytest.mark.asyncio
-async def test_a_superseded_refresh_cannot_overwrite_a_newer_one(collapse):
+async def test_a_superseded_reply_cannot_overwrite_a_newer_one(collapse):
+    app = KdApp(client=FakeClient(), namespace="api", state=collapse)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        screen = app.screen
+        block = screen.query(ContextBlock)[0]
+        fresh = block.report
+        assert fresh is not None
+
+        stale = ContextReport(context=PROD, counts={"Deployment": 999})
+        screen.deliver(stale, screen.generation[PROD] - 1)
+        await pilot.pause()
+
+        assert block.report is fresh, "a reply from a superseded request must be dropped"
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_slower_than_the_interval_still_gets_its_data(collapse):
+    """Guards the bug where a 5s auto-refresh restarted an 8s cluster into never showing."""
     client = SlowClient()
     app = KdApp(client=client, namespace="api", state=collapse)
     async with app.run_test(size=(120, 40)) as pilot:
@@ -454,23 +474,19 @@ async def test_a_superseded_refresh_cannot_overwrite_a_newer_one(collapse):
         while not client.has_gates_for(1):
             await pilot.pause()
 
-        await pilot.press("R")
-        await pilot.pause()
-        while not client.has_gates_for(2):
+        for _ in range(5):
+            app.screen.reload_all()
             await pilot.pause()
 
-        client.release(2)
-        await pilot.pause()
-        await pilot.pause()
+        assert len(client.report_calls) == 2, "a request already in flight must not be restarted"
+
         client.release(1)
         await app.workers.wait_for_complete()
         await pilot.pause()
 
-        for block in app.screen.query(ContextBlock):
-            assert block.report is not None
-            assert block.report.counts["Deployment"] == 2, (
-                "the stale first-round reply must not replace the newer one"
-            )
+        blocks = app.screen.query(ContextBlock)
+        assert all(block.report is not None for block in blocks)
+        assert not any(block.refreshing for block in blocks)
 
 
 @pytest.mark.asyncio
@@ -1101,3 +1117,26 @@ async def test_arrows_still_edit_the_filter_on_the_namespace_screen(collapse):
 
         assert app.screen.query_one("#filter").value == "xap", "left must move the text cursor here"
         assert isinstance(app.screen, NamespaceScreen)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_in_flight_does_not_hide_the_age_of_the_data(collapse):
+    client = SlowClient()
+    app = KdApp(client=client, namespace="api", state=collapse)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        while not client.has_gates_for(1):
+            await pilot.pause()
+
+        block = app.screen.query(ContextBlock)[0]
+        assert "loading…" in block.border_subtitle
+
+        client.release(1)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "just now" in block.border_subtitle
+
+        block.mark_refreshing()
+        await pilot.pause()
+        assert "just now" in block.border_subtitle, "an in-flight refresh must not erase the age"
+        assert "↻" in block.border_subtitle

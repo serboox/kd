@@ -292,8 +292,10 @@ class ContextBlock(Static):
         self.border_title = f"[{colour}]●[/] [bold]{name}[/bold] [{self.palette.muted}]{fold}[/]"
 
     def retime(self) -> None:
-        age = "refreshing…" if self.refreshing else ago(self.age)
-        self.border_subtitle = escape(f"{self.context}  ·  {age}")
+        """Keep the age of the data visible; a refresh in flight is a note, not a replacement."""
+        age = "loading…" if self.report is None else ago(self.age)
+        marker = " ↻" if self.refreshing else ""
+        self.border_subtitle = escape(f"{self.context}  ·  {age}{marker}")
 
     @property
     def age(self) -> float | None:
@@ -328,6 +330,7 @@ class ReportScreen(Screen):
         self.auto_timer = None
         self.clock_timer = None
         self.generation: dict[str, int] = {}
+        self.inflight: set[str] = set()
 
     def compose(self) -> ComposeResult:
         app: KdApp = self.app  # type: ignore[assignment]
@@ -472,6 +475,8 @@ class ReportScreen(Screen):
             self.refresh_block(block)
 
     def refresh_block(self, block: ContextBlock) -> None:
+        if block.context in self.inflight:
+            return
         block.mark_refreshing()
         self.reload_context(block.context)
 
@@ -513,8 +518,12 @@ class ReportScreen(Screen):
             self.auto_timer = self.set_interval(self.interval, self.reload_all)
 
     def reload_context(self, context: str) -> None:
+        """A cluster slower than the refresh interval must not be restarted into starvation."""
+        if context in self.inflight:
+            return
         generation = self.generation.get(context, 0) + 1
         self.generation[context] = generation
+        self.inflight.add(context)
         self.fetch_context(context, generation)
 
     @work(thread=True, group="context", exit_on_error=False)
@@ -528,6 +537,7 @@ class ReportScreen(Screen):
 
     def deliver(self, report: ContextReport, generation: int) -> None:
         """Drop results of superseded requests so a slow reply cannot bury a fresh one."""
+        self.inflight.discard(report.context)
         if not self.is_attached or generation != self.generation.get(report.context):
             return
         for block in self.blocks:
