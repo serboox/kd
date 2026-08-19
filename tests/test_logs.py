@@ -247,18 +247,21 @@ async def test_a_stream_that_arrives_after_a_reload_is_stopped_not_stored(state)
         while not client.follow_calls:
             await pilot.pause()
 
-        screen.reload()  # a reload lands while follow_logs() is still starting up
+        # Turning following off lands while follow_logs() is still starting up, so the stream
+        # that finally arrives belongs to a generation nobody is watching any more.
+        await pilot.press("f")
         await pilot.pause()
+        assert not screen.following
+
         client.may_return.set()
-        for _ in range(20):
+        for _ in range(30):
             await pilot.pause()
 
-        assert len(client.streams) >= 2, "the reload starts a second stream"
+        assert len(client.streams) == 1, "following was switched off, so no second stream starts"
         assert client.streams[0].stopped.is_set(), (
             "a stream that arrives after its generation expired must be stopped, not stored"
         )
-        assert screen.stream_handle is client.streams[-1]
-        assert not client.streams[-1].stopped.is_set(), "the current stream stays alive"
+        assert screen.stream_handle is None
 
 
 class EndingStreamClient(LoggingClient):
