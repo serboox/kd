@@ -42,25 +42,26 @@ Everything is read-only: `kd` never writes to a cluster.
 
 ## Install
 
-With [mise](https://mise.jdx.dev):
+With [mise](https://mise.jdx.dev) — `install` puts `kd` on your `PATH` (in `~/.local/bin`), so it
+runs from anywhere:
 
 ```bash
-mise run install
-mise run run
+mise run install      # install kd system-wide
+mise run uninstall    # take it back off
+```
+
+To work on it instead of installing it:
+
+```bash
+mise run sync         # create the virtualenv
+mise run run          # launch from the checkout
 ```
 
 With uv directly:
 
 ```bash
-uv sync
-uv run kd
-```
-
-Or as a standalone tool:
-
-```bash
-uv tool install .
-kd
+uv tool install .     # same installation, without mise
+uv sync && uv run kd  # or just run it from the checkout
 ```
 
 ## Usage
@@ -210,6 +211,7 @@ mise run check      # lint, formatting and tests
 mise run test
 mise run lint
 mise run fmt
+mise run sync       # refresh the virtualenv after a dependency change
 ```
 
 Tests drive the real UI through Textual's pilot — keystrokes go through the app's own event and

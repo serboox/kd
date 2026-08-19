@@ -2,9 +2,20 @@
 python = "3.13"
 uv = "latest"
 
-[tasks.install]
+[tasks.sync]
 description = "Create the virtualenv and install every dependency"
 run = "uv sync"
+
+[tasks.install]
+description = "Install kd system-wide (into ~/.local/bin) so it runs from anywhere"
+run = [
+    "uv tool install --force .",
+    "command -v kd",
+]
+
+[tasks.uninstall]
+description = "Remove the installed kd"
+run = "uv tool uninstall kd"
 
 [tasks.run]
 description = "Launch kd"
