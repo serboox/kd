@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 
 from rich.markup import escape
@@ -11,7 +12,17 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Select, Static
+from textual.widgets import (
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    OptionList,
+    RichLog,
+    Select,
+    Static,
+)
 from textual.widgets.option_list import Option
 
 from .kube import (
@@ -681,15 +692,24 @@ class PodScreen(Screen):
     BINDINGS = [
         Binding("escape", "app.pop_screen", "Back"),
         Binding("left", "app.pop_screen", "Back", priority=True),
+        Binding("enter,right", "open_logs", "Logs", priority=True),
         Binding("r", "reload", "Refresh"),
         Binding("q", "app.quit", "Quit"),
     ]
+
+    def action_open_logs(self) -> None:
+        table = self.query_one("#pods", DataTable)
+        if not self.pods or table.cursor_row is None:
+            return
+        index = min(table.cursor_row, len(self.pods) - 1)
+        self.app.push_screen(LogScreen(self.context, self.namespace, self.pods[index]))
 
     def __init__(self, context: str, namespace: str) -> None:
         super().__init__()
         self.context = context
         self.namespace = namespace
         self.generation = 0
+        self.pods: tuple[PodDetail, ...] = ()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -740,6 +760,7 @@ class PodScreen(Screen):
         """Drop a superseded reload so a slow reply cannot bury a fresh pod list."""
         if not self.is_attached or generation != self.generation:
             return
+        self.pods = pods
         palette: Palette = self.app.palette  # type: ignore[attr-defined]
         table = self.query_one("#pods", DataTable)
         table.clear()
@@ -775,6 +796,228 @@ class PodScreen(Screen):
             segments.append(f"[{palette.muted}]no metrics-server[/]")
         elif pods and measured < len(pods):
             segments.append(f"[{palette.muted}]metrics for {measured} of {len(pods)} pods[/]")
+        self.query_one("#status", Static).update(joined(segments, palette))
+
+
+LOG_BUFFER = 5000
+LOG_FLUSH = 0.2
+
+
+class LogScreen(Screen):
+    """One pod's log: a snapshot by default, a live stream on demand."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Back"),
+        Binding("left", "app.pop_screen", "Back", priority=True),
+        Binding("f", "toggle_follow", "Follow"),
+        Binding("r", "reload", "Reload"),
+        Binding("p", "toggle_previous", "Previous run"),
+        Binding("c", "next_container", "Container"),
+        Binding("w", "toggle_wrap", "Wrap"),
+        Binding("q", "app.quit", "Quit"),
+    ]
+
+    def __init__(self, context: str, namespace: str, pod: PodDetail) -> None:
+        super().__init__()
+        self.context = context
+        self.namespace = namespace
+        self.pod = pod
+        self.container_index = 0
+        self.following = False
+        self.previous = False
+        self.generation = 0
+        self.pending: deque[str] = deque(maxlen=LOG_BUFFER)
+        self.flush_timer = None
+        self.stream_handle = None
+        self.stream_lock = threading.Lock()
+
+    @property
+    def container(self) -> str | None:
+        if len(self.pod.containers) <= 1:
+            return self.pod.containers[0] if self.pod.containers else None
+        return self.pod.containers[self.container_index % len(self.pod.containers)]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Horizontal(
+            Static(f"{HELM} [bold]{escape(self.pod.name)}[/bold]", id="summary"),
+            Static("", id="logmode"),
+            id="summary-bar",
+        )
+        yield RichLog(id="log", max_lines=LOG_BUFFER, wrap=False, highlight=False, markup=False)
+        yield Static("loading…", id="status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.flush_timer = self.set_interval(LOG_FLUSH, self.flush, pause=True)
+        self.reload()
+
+    def on_unmount(self) -> None:
+        """A follow left running would keep a kubectl and its auth helper alive for nothing."""
+        self.generation += 1
+        self.following = False
+        self.stop_stream()
+        if self.flush_timer is not None:
+            self.flush_timer.stop()
+            self.flush_timer = None
+        self.workers.cancel_node(self)
+
+    def stop_stream(self) -> None:
+        with self.stream_lock:
+            stream, self.stream_handle = self.stream_handle, None
+        if stream is not None:
+            stream.stop()
+
+    def action_reload(self) -> None:
+        self.reload()
+
+    def action_toggle_follow(self) -> None:
+        self.following = not self.following
+        self.reload()
+
+    def action_toggle_previous(self) -> None:
+        self.previous = not self.previous
+        self.following = False
+        self.reload()
+
+    def action_next_container(self) -> None:
+        if len(self.pod.containers) > 1:
+            self.container_index += 1
+            self.reload()
+
+    def action_toggle_wrap(self) -> None:
+        log = self.query_one("#log", RichLog)
+        log.wrap = not log.wrap
+        log.refresh()
+
+    def reload(self) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        if app.stopping:
+            return
+        self.generation += 1
+        self.stop_stream()
+        self.workers.cancel_group(self, "log")
+        self.query_one("#log", RichLog).clear()
+        with self.stream_lock:
+            self.pending.clear()
+        self.describe()
+        if self.following:
+            self.flush_timer.resume()
+            self.stream(self.generation)
+        else:
+            self.flush_timer.pause()
+            self.snapshot(self.generation)
+
+    @work(thread=True, group="log", exit_on_error=False)
+    def snapshot(self, generation: int) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        try:
+            text = app.client.logs(
+                self.context,
+                self.namespace,
+                self.pod.name,
+                container=self.container,
+                previous=self.previous,
+            )
+        except Exception as exc:  # noqa: BLE001 - the screen must say why, not stay blank
+            self.app.call_from_thread(self.fail, str(exc) or exc.__class__.__name__, generation)
+            return
+        self.app.call_from_thread(self.show, text.splitlines(), generation)
+
+    @work(thread=True, group="log", exit_on_error=False)
+    def stream(self, generation: int) -> None:
+        app: KdApp = self.app  # type: ignore[assignment]
+        try:
+            handle = app.client.follow_logs(
+                self.context,
+                self.namespace,
+                self.pod.name,
+                container=self.container,
+            )
+        except Exception as exc:  # noqa: BLE001 - a stream that will not start must say so
+            self.app.call_from_thread(self.fail, str(exc) or exc.__class__.__name__, generation)
+            return
+
+        with self.stream_lock:
+            # Claim the handle under the same lock that retires it, or a reload racing with
+            # this line would leave the newer kubectl running with nobody holding it.
+            if generation != self.generation:
+                handle.stop()
+                return
+            self.stream_handle = handle
+
+        try:
+            for line in handle.lines():
+                if generation != self.generation:
+                    return
+                with self.stream_lock:
+                    self.pending.append(line.rstrip("\n"))
+        except Exception as exc:  # noqa: BLE001 - a stream that dies must say so
+            self.app.call_from_thread(self.fail, str(exc) or exc.__class__.__name__, generation)
+            return
+        self.app.call_from_thread(self.stream_ended, generation)
+
+    def stream_ended(self, generation: int) -> None:
+        """A pod that stopped writing ends the stream; saying "following" then would be a lie."""
+        if not self.is_attached or generation != self.generation:
+            return
+        self.flush()
+        self.following = False
+        self.stop_stream()
+        if self.flush_timer is not None:
+            self.flush_timer.pause()
+        self.describe()
+
+    def flush(self) -> None:
+        """Batch the stream: a repaint per line would spin the CPU on a chatty pod."""
+        if not self.is_attached:
+            return
+        with self.stream_lock:
+            lines = list(self.pending)
+            self.pending.clear()
+        if not lines:
+            return
+        log = self.query_one("#log", RichLog)
+        for line in lines:
+            log.write(line)
+        self.describe(len(lines))
+
+    def show(self, lines: list[str], generation: int) -> None:
+        if not self.is_attached or generation != self.generation:
+            return
+        log = self.query_one("#log", RichLog)
+        for line in lines:
+            log.write(line)
+        self.describe(len(lines))
+
+    def fail(self, message: str, generation: int) -> None:
+        if not self.is_attached or generation != self.generation:
+            return
+        palette: Palette = self.app.palette  # type: ignore[attr-defined]
+        self.following = False
+        self.stop_stream()
+        if self.flush_timer is not None:
+            self.flush_timer.pause()
+        self.query_one("#logmode", Static).update(f"[{palette.muted}]stopped[/]")
+        self.query_one("#status", Static).update(f"[{palette.dead}]▲ {escape(message)}[/]")
+
+    def describe(self, added: int = 0) -> None:
+        if not self.is_attached:
+            return
+        palette: Palette = self.app.palette  # type: ignore[attr-defined]
+        mode = "following" if self.following else "snapshot"
+        colour = palette.alive if self.following else palette.muted
+        self.query_one("#logmode", Static).update(
+            f"[{colour}]{mode}[/]"
+            + (f"  [{palette.muted}]{self.previous and 'previous run' or ''}[/]")
+        )
+        segments = [
+            f"[{palette.muted}]container[/] [{palette.text}]{escape(self.container or '-')}[/]",
+            f"[{palette.muted}]on[/] [{palette.text}]{escape(short_context(self.context))}[/]",
+            f"[{palette.muted}]f follow · p previous run · r reload · w wrap[/]",
+        ]
+        if added:
+            segments.insert(1, f"[{palette.muted}]{plural(added, 'line')}[/]")
         self.query_one("#status", Static).update(joined(segments, palette))
 
 

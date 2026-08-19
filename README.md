@@ -83,7 +83,12 @@ not merely outlined); `Shift+↑` `Shift+↓` move the block itself; `→` or `E
 line; `r` refreshes just that context; `R` refreshes every unfolded one; `i` cycles the auto-refresh
 interval; `q` quits.
 
-**Pod list** — `↑` `↓` walk the pods; `←` or `Esc` returns to the report; `r` refreshes.
+**Pod list** — `↑` `↓` walk the pods; `→` or `Enter` opens the selected pod's log; `←` or `Esc`
+returns to the report; `r` refreshes.
+
+**Pod log** — `f` follows the log live, `p` shows the previous run (what a crash-looping pod said
+before it died), `c` cycles containers when the pod has several, `w` toggles wrapping, `r` reloads,
+`←` or `Esc` returns to the pod list.
 
 Left and right read as depth throughout: `→` goes deeper, `←` comes back. On the namespace picker the
 horizontal arrows stay with the filter text, where a cursor is what you actually want.
@@ -124,6 +129,16 @@ columns read `-` and the status line says so.
  api-7d9f-abcde          1/1    Running           0              10d  9m    107Mi   app:1.42.0   node-a
  2 pods │ ↻ 3 restarts │ ▲ 1 unhealthy
 ```
+
+### Logs
+
+`Enter` on a pod opens its log: the last 500 lines by default, `f` for a live stream. Following spawns
+one `kubectl logs --follow` and stops it the moment you leave the screen, switch container, or turn
+following off — a stream left running would keep a kubectl and its auth helper alive for nothing.
+Incoming lines are batched five times a second rather than repainting per line, and the buffer is
+capped at 5000 lines, so a chatty pod costs neither CPU nor unbounded memory.
+
+`p` reads `--previous`, which is usually the only way to see why a `CrashLoopBackOff` pod died.
 
 ### Health
 

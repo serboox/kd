@@ -9,17 +9,41 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 # Every kubectl call against GKE forks a gcloud auth helper, so keep the fan-out modest.
 MAX_PARALLEL_CONTEXTS = 4
+DEFAULT_TAIL = 500
 
 
 class KubectlError(RuntimeError):
     pass
+
+
+class LogStream:
+    """A running `kubectl logs --follow`, stoppable from the thread that did not start it."""
+
+    def __init__(self, process: subprocess.Popen, forget) -> None:
+        self.process = process
+        self._forget = forget
+        self._stopped = False
+
+    def lines(self) -> Iterator[str]:
+        try:
+            if self.process.stdout is not None:
+                yield from self.process.stdout
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        _kill(self.process)
+        self._forget(self.process)
 
 
 class AuthExpired(KubectlError):
@@ -118,6 +142,7 @@ class PodDetail:
     memory: str | None
     node: str
     images: tuple[str, ...]
+    containers: tuple[str, ...]
     healthy: bool
 
 
@@ -216,6 +241,22 @@ def short_image(image: str) -> str:
         repository, digest = name.split("@sha256:", 1)
         return f"{repository}@{digest[:12]}"
     return name
+
+
+def pod_containers(pod: dict) -> tuple[str, ...]:
+    """Container names in spec order, which is the order kubectl logs expects."""
+    named = [
+        container.get("name")
+        for container in pod.get("spec", {}).get("containers") or []
+        if container.get("name")
+    ]
+    if named:
+        return tuple(named)
+    return tuple(
+        container.get("name")
+        for container in pod.get("status", {}).get("containerStatuses") or []
+        if container.get("name")
+    )
 
 
 def pod_images(pod: dict) -> tuple[str, ...]:
@@ -349,6 +390,7 @@ def pod_details(
                 memory=memory,
                 node=pod.get("spec", {}).get("nodeName") or "",
                 images=pod_images(pod),
+                containers=pod_containers(pod),
                 healthy=healthy,
             )
         )
@@ -392,19 +434,7 @@ class KubectlClient:
         if context:
             cmd += ["--context", context, "--request-timeout", f"{self.timeout}s"]
         cmd += list(args)
-        try:
-            process = subprocess.Popen(  # noqa: S603 - cmd is built from our own arguments
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-        except FileNotFoundError as exc:
-            raise KubectlError(f"{self.binary} not found in PATH") from exc
-        except OSError as exc:
-            raise KubectlError(f"cannot run {self.binary}: {exc}") from exc
-
+        process = self._spawn(args, context)
         with self._lock:
             self._running.add(process)
         try:
@@ -419,6 +449,29 @@ class KubectlClient:
         if process.returncode != 0 and auth_expired(stderr):
             raise AuthExpired(AUTH_ADVICE)
         return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+    def _spawn(self, args: Sequence[str], context: str | None = None) -> subprocess.Popen:
+        cmd = [self.binary]
+        if self.kubeconfig:
+            cmd += ["--kubeconfig", self.kubeconfig]
+        if context:
+            cmd += ["--context", context, "--request-timeout", f"{self.timeout}s"]
+        cmd += list(args)
+        try:
+            process = subprocess.Popen(  # noqa: S603 - cmd is built from our own arguments
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise KubectlError(f"{self.binary} not found in PATH") from exc
+        except OSError as exc:
+            raise KubectlError(f"cannot run {self.binary}: {exc}") from exc
+        with self._lock:
+            self._running.add(process)
+        return process
 
     def terminate_all(self) -> None:
         """Kill what is still running, auth helpers included: they live in our process group."""
@@ -569,6 +622,55 @@ class KubectlClient:
             self._metricless.add(context)
             return {}
         return parse_usage(top.stdout)
+
+    def log_args(
+        self,
+        namespace: str,
+        pod: str,
+        container: str | None = None,
+        tail: int = DEFAULT_TAIL,
+        previous: bool = False,
+        follow: bool = False,
+    ) -> list[str]:
+        args = ["logs", pod, "-n", namespace, f"--tail={tail}"]
+        if container:
+            args += ["-c", container]
+        if previous:
+            args.append("--previous")
+        if follow:
+            args.append("--follow")
+        return args
+
+    def logs(
+        self,
+        context: str,
+        namespace: str,
+        pod: str,
+        container: str | None = None,
+        tail: int = DEFAULT_TAIL,
+        previous: bool = False,
+    ) -> str:
+        args = self.log_args(namespace, pod, container, tail, previous)
+        result = self._run(args, context=context)
+        if result.returncode != 0:
+            raise KubectlError(_clean_error(result.stderr) or "cannot read logs")
+        return result.stdout
+
+    def follow_logs(
+        self,
+        context: str,
+        namespace: str,
+        pod: str,
+        container: str | None = None,
+        tail: int = DEFAULT_TAIL,
+    ) -> LogStream:
+        """A live log with a handle to stop it; a reader thread cannot be cancelled from outside."""
+        args = self.log_args(namespace, pod, container, tail, follow=True)
+        return LogStream(self._spawn(args, context=context), self._forget)
+
+    def _forget(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._running.discard(process)
 
     def reports(self, contexts: Sequence[str], namespace: str) -> list[ContextReport]:
         def build(context: str) -> ContextReport:
